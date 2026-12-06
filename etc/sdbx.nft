@@ -1,0 +1,43 @@
+#!/usr/sbin/nft -f
+# /etc/sdbx/sdbx.nft - host-side isolation for every sdbx TAP device.
+#
+# Policy: the host may open SSH (tcp/22) to a guest. A guest may answer that
+# session and nothing else: it cannot open a connection to the host, and it is
+# never routed anywhere. A drop verdict is final in netfilter, so these rules
+# hold whatever ufw, Docker or other tables decide, and whatever the value of
+# net.ipv4.ip_forward.
+#
+# Guest-initiated packets are dropped as early as connection tracking allows
+# (prerouting), counted and logged with a rate limit: for a detonation they
+# are evidence of what the sample tried to reach. The input and forward chains
+# repeat the verdict as defence in depth.
+
+table inet sdbx
+delete table inet sdbx
+
+table inet sdbx {
+	chain guest_in {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "sdbx-tap*" ct state established,related accept
+		iifname "sdbx-tap*" limit rate 20/second burst 40 packets log prefix "sdbx guest drop: "
+		iifname "sdbx-tap*" counter drop
+	}
+
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname "sdbx-tap*" ct state established,related accept
+		iifname "sdbx-tap*" counter drop
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "sdbx-tap*" counter drop
+		oifname "sdbx-tap*" counter drop
+	}
+
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "sdbx-tap*" tcp dport 22 accept
+		oifname "sdbx-tap*" counter drop
+	}
+}

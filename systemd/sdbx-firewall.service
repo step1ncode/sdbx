@@ -1,0 +1,14 @@
+[Unit]
+Description=nftables isolation rules for sdbx Firecracker sandboxes
+Documentation=man:nft(8)
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/sdbx/sdbx.nft
+ExecReload=/usr/sbin/nft -f /etc/sdbx/sdbx.nft
+ExecStop=/usr/sbin/nft delete table inet sdbx
+
+[Install]
+WantedBy=multi-user.target

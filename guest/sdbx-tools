@@ -1,0 +1,28 @@
+#!/bin/sh
+# sdbx-tools - list the analysis toolbox of this sandbox, by category.
+#   sdbx-tools          print every category; missing commands are marked
+#   sdbx-tools --check  print only missing commands, exit 1 if there is one
+# The list is /etc/sdbx-toolbox, generated from GUEST_TOOLBOX at image build.
+list=/etc/sdbx-toolbox
+check=no
+[ "${1-}" = "--check" ] && check=yes
+[ -r "$list" ] || { echo "sdbx-tools: $list not found" >&2; exit 2; }
+
+missing=0
+while read -r category commands; do
+	case $category in
+	'' | '#'*) continue ;;
+	esac
+	line=''
+	for c in $commands; do
+		if command -v "$c" >/dev/null 2>&1; then
+			line="$line $c"
+		else
+			missing=$((missing + 1))
+			if [ "$check" = yes ]; then echo "missing: $c ($category)"; else line="$line [$c: MISSING]"; fi
+		fi
+	done
+	[ "$check" = yes ] || printf '%-11s%s\n' "$category" "$line"
+done <"$list"
+
+[ "$missing" -eq 0 ]

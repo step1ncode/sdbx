@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sdbx: a disposable Firecracker microVM for malware analysis</title>
+<meta name="description" content="sdbx runs each malware sample in a jailed Firecracker microVM on Ubuntu, reachable over SSH only, with no route out. The VM, its disk and its network device are destroyed after every analysis.">
+<meta property="og:title" content="sdbx: a disposable Firecracker microVM for malware analysis">
+<meta property="og:description" content="Jailed Firecracker microVM sandbox for malware triage and detonation. SSH in, nothing out, destroyed after every analysis.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://step1ncode.github.io/sdbx/docs/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="docs/mark.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/big-shoulders-display-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Big Shoulders Display";font-weight:800;font-display:swap;src:url(assets/fonts/big-shoulders-display-latin-800-normal.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Sans";font-weight:400;font-display:swap;src:url(assets/fonts/ibm-plex-sans-latin-400-normal.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Sans";font-weight:600;font-display:swap;src:url(assets/fonts/ibm-plex-sans-latin-600-normal.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Mono";font-weight:400;font-display:swap;src:url(assets/fonts/ibm-plex-mono-latin-400-normal.woff2) format("woff2")}
+@font-face{font-family:"IBM Plex Mono";font-weight:600;font-display:swap;src:url(assets/fonts/ibm-plex-mono-latin-600-normal.woff2) format("woff2")}
+:root{
+  --ink:#0F1F29; --ink-2:#1A2F3B; --paper:#EDF0EE; --card:#F8FAF8; --line:#C9D1CE;
+  --amber:#F2A900; --red:#E5482B; --red-deep:#B5341B; --teal:#0B6170; --steel:#52646E; --steel-light:#93A3AD;
+  --display:"Big Shoulders Display","Arial Narrow",Impact,sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;
+  --gutter:clamp(16px,4vw,48px); --measure:1120px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 17px/1.6 var(--body)}
+a{color:var(--teal);text-underline-offset:3px}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--amber);outline-offset:3px;border-radius:2px}
+code,pre,kbd{font-family:var(--mono);font-size:.9em}
+h1,h2{font-family:var(--display);font-weight:800;line-height:1;letter-spacing:.005em;margin:0}
+h2{font-size:clamp(2.2rem,5vw,3.4rem)}
+h3{font:600 1.05rem/1.35 var(--body);margin:0 0 .35em}
+p{margin:0 0 1em;max-width:68ch}
+.wrap{max-width:var(--measure);margin:0 auto;padding:0 var(--gutter)}
+
+/* header + hero share the dark band */
+.band{background:var(--ink);color:var(--paper)}
+.band a{color:var(--paper)}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:18px;padding-bottom:18px}
+.brand{display:flex;align-items:center;color:var(--paper);text-decoration:none}
+.brand svg{height:34px;width:auto;display:block}
+.top nav{display:flex;gap:clamp(12px,2.4vw,28px);font-size:.95rem;flex-wrap:wrap;justify-content:flex-end}
+.top nav a{text-decoration:none;color:var(--steel-light)}
+.top nav a:hover{color:var(--paper)}
+.top nav a.repo{color:var(--paper);border-bottom:2px solid var(--amber)}
+
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(28px,5vw,72px);align-items:center;padding-top:clamp(28px,6vw,72px);padding-bottom:clamp(48px,8vw,104px)}
+.hero h1{font-size:clamp(2.7rem,5.4vw,4.3rem);text-wrap:balance}
+.hero .lede{font-size:1.15rem;color:#C5D0D4;margin:1.2em 0 1.6em;max-width:46ch}
+.actions{display:flex;flex-wrap:wrap;gap:12px 22px;align-items:center}
+.btn{display:inline-block;background:var(--amber);color:var(--ink)!important;font-weight:600;text-decoration:none;padding:.7em 1.15em;border-radius:4px}
+.btn:hover{background:#FFBE26}
+
+/* containment diagram: every border is a real boundary */
+.layers{--pad:clamp(10px,1.6vw,18px);font-size:.82rem;line-height:1.35}
+.layer{position:relative;border:2px solid;border-radius:8px;padding:calc(var(--pad) + 1.5em) var(--pad) var(--pad)}
+.layer>.tag{position:absolute;top:-.75em;left:12px;background:var(--ink);padding:0 8px;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}
+.layer>.tag b{font-weight:600}
+.layer>.tag span{color:var(--steel-light)}
+.l-host{border-color:#3B5464}
+.l-net{border-color:var(--amber);padding-right:calc(var(--pad) + clamp(64px,9vw,120px))}
+.l-net>.tag b{color:var(--amber)}
+.l-jail{border-color:var(--steel-light);border-style:dashed}
+.l-vmm{border-color:var(--paper)}
+.l-guest{border-color:var(--red);background:#3A1A16;padding:var(--pad);border-radius:6px}
+.l-guest strong{display:block;color:#FFB4A4;font-weight:600}
+.l-guest code{display:block;margin-top:.5em;color:var(--paper)}
+.l-guest small{color:#E8B9AF;font-size:1em}
+.egress{position:absolute;left:100%;top:50%;height:2px;margin-left:2px;
+  width:calc(var(--pad)*2 + 8px + clamp(64px,9vw,120px) - 22px);
+  background:repeating-linear-gradient(90deg,var(--red) 0 6px,transparent 6px 11px)}
+.egress::before{content:"";position:absolute;left:0;top:-4px;width:10px;height:10px;border-radius:50%;background:var(--red);animation:probe 2.8s cubic-bezier(.3,0,.6,1) infinite}
+.egress::after{content:"×";position:absolute;right:-9px;top:-17px;font:800 30px/1 var(--display);color:var(--red);background:var(--ink)}
+.egress-note{position:absolute;right:var(--pad);bottom:var(--pad);width:clamp(64px,9vw,120px);margin-right:-6px;text-align:right;color:#FFB4A4;font-size:.78rem;line-height:1.25}
+@keyframes probe{0%{left:0;opacity:0}12%{opacity:1}78%{left:calc(100% - 14px);opacity:1}100%{left:calc(100% - 14px);opacity:0}}
+@media (prefers-reduced-motion:reduce){.egress::before{animation:none;left:calc(100% - 22px)}html{scroll-behavior:auto}}
+.diagram-foot{margin:14px 0 0;color:var(--steel-light);font-size:.85rem;max-width:none}
+.diagram-foot b{color:var(--paper);font-weight:600}
+
+section{padding:clamp(48px,7vw,96px) 0}
+section+section{border-top:1px solid var(--line)}
+.intro{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:clamp(20px,5vw,72px);margin-bottom:clamp(24px,4vw,44px)}
+.intro p{color:var(--steel);margin:0;align-self:end}
+
+/* premise */
+.premise blockquote{margin:0 0 clamp(28px,4vw,48px);font:800 clamp(2rem,4.6vw,3.3rem)/1.05 var(--display);max-width:22ch;text-wrap:balance}
+.premise blockquote em{font-style:normal;color:var(--red-deep)}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,40px);list-style:none;padding:0;margin:0}
+.three li{border-top:3px solid var(--ink);padding-top:14px}
+.three p{color:var(--steel);margin:0}
+
+/* boundaries */
+table{border-collapse:collapse;width:100%}
+.bounds th,.bounds td{text-align:left;vertical-align:top;padding:16px 20px 16px 0;border-top:1px solid var(--line)}
+.bounds thead th{font-weight:600;color:var(--steel);font-size:.9rem;border-top:0;padding-bottom:10px}
+.bounds tbody th{font:800 1.5rem/1.1 var(--display);width:22%;white-space:nowrap}
+.bounds td:last-child{padding-right:0}
+.bounds code{background:#DDE3E0;padding:.08em .35em;border-radius:3px}
+
+/* terminal */
+.term{background:var(--ink);color:#D5DEE0;border-radius:8px;padding:clamp(16px,2.6vw,28px);overflow-x:auto;margin:0;font:400 .86rem/1.55 var(--mono)}
+.term .c{color:var(--steel-light)}
+.term .a{color:var(--amber)}
+.term .ok{color:#6FD39A}
+.term .s{color:var(--amber);font-weight:600}
+.two{display:grid;grid-template-columns:minmax(0,1fr);max-width:860px;gap:clamp(16px,2.4vw,28px)}
+.two figure{margin:0;min-width:0}
+.two figcaption{font-size:.92rem;color:var(--steel);margin-top:10px}
+
+/* proof */
+.checks{list-style:none;margin:0;padding:0;border-bottom:1px solid var(--line)}
+.checks li{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:6px clamp(20px,5vw,72px);padding:16px 0;border-top:1px solid var(--line)}
+.checks pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:.84rem;line-height:1.5;color:var(--ink)}
+.checks .expect{color:var(--teal);font-weight:600}
+.note{margin-top:clamp(24px,3vw,36px);border-left:6px solid var(--amber);background:var(--card);padding:18px 22px;border-radius:0 6px 6px 0}
+.note p{margin:0;max-width:78ch}
+
+/* toolbox */
+.tools{margin:0}
+.tool-row{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:6px clamp(20px,5vw,72px);padding:14px 0;border-top:1px solid var(--line)}
+.tool-row dt{font-weight:600}
+.tool-row dt .n{color:var(--steel);font-weight:400;margin-left:.4em}
+.tool-row dd{margin:0;display:flex;flex-wrap:wrap;gap:6px}
+.tool-row code{background:#DDE3E0;padding:.1em .45em;border-radius:3px;font-size:.84rem}
+.after{color:var(--steel);margin-top:22px}
+
+/* limits */
+.limits{background:var(--ink);color:var(--paper);border-top:0}
+.limits .intro p{color:var(--steel-light)}
+.limit-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 clamp(24px,5vw,72px)}
+.limit-list li{border-top:1px solid #33495A;padding:18px 0}
+.limit-list p{color:#B9C6CB;margin:0;font-size:.97rem}
+.limits a{color:var(--amber)}
+
+/* install */
+.steps{list-style:none;counter-reset:s;margin:0;padding:0}
+.steps li{counter-increment:s;display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:10px clamp(20px,5vw,72px);padding:20px 0;border-top:1px solid var(--line);align-items:start}
+.steps h3::before{content:counter(s);font:800 2.4rem/1 var(--display);color:var(--red-deep);margin-right:.35em;vertical-align:-.12em}
+.steps p{color:var(--steel);margin:0}
+.steps pre{margin:0;background:var(--ink);color:#D5DEE0;border-radius:6px;padding:14px 16px;overflow-x:auto;font-size:.84rem;line-height:1.5}
+.cta{margin-top:28px}
+
+footer{background:var(--ink);color:var(--steel-light);padding:32px 0;font-size:.92rem}
+footer .wrap{display:flex;flex-wrap:wrap;gap:10px 32px;justify-content:space-between}
+footer a{color:var(--paper)}
+footer p{margin:0;max-width:none}
+
+@media (max-width:860px){
+  .hero,.intro,.checks li,.tool-row,.steps li{grid-template-columns:minmax(0,1fr)}
+  .three,.two,.limit-list{grid-template-columns:minmax(0,1fr)}
+  .top nav a:not(.repo){display:none}
+  .bounds thead{display:none}
+  .bounds tr{display:block;border-top:1px solid var(--line);padding:16px 0}
+  .bounds th,.bounds td{display:block;border:0;padding:0 0 6px;width:auto}
+  .bounds td::before{content:attr(data-h) ": ";font-weight:600;color:var(--steel)}
+  .layer>.tag span{display:none}
+}
+</style>
+</head>
+<body>
+
+<div class="band">
+  <header class="wrap top">
+    <a class="brand" href="#top" aria-label="sdbx, top of page">
+      <svg viewBox="0 6 256 100" role="img" aria-hidden="true"><path fill="currentColor" d="M27.95 101.3Q15.40 101.3 9.94 95.90Q4.48 90.51 3.90 78.16Q3.83 76.01 3.90 73.18Q3.96 70.36 4.03 69.71H21.06Q20.99 73.09 20.99 75.88Q20.99 78.68 21.06 80.24Q21.25 83.75 23.04 85.24Q24.83 86.74 27.95 86.74Q31.98 86.74 33.80 85.24Q35.62 83.75 35.62 80.24Q35.62 78.61 35.62 78.35Q35.62 78.09 35.62 77.86Q35.62 77.64 35.62 76.08Q35.62 74.13 34.67 72.73Q33.73 71.33 31.46 70.75L22.23 68.15Q16.38 66.46 12.15 63.92Q7.93 61.39 5.65 57.48Q3.38 53.58 3.38 47.87Q3.38 46.89 3.38 45.98Q3.38 45.07 3.38 44.23Q3.38 31.62 9.1 26.16Q14.82 20.70 28.86 20.70Q41.53 20.70 46.86 25.96Q52.19 31.23 52.78 43.32Q52.91 45.46 52.84 48.39Q52.78 51.31 52.65 52.03H34.97Q35.03 50.86 35.06 48.61Q35.1 46.37 35.06 44.19Q35.03 42.01 34.97 41.11Q34.77 37.98 33.44 36.62Q32.11 35.25 28.86 35.25Q25.35 35.25 23.92 36.62Q22.49 37.98 22.36 41.11Q22.29 42.54 22.26 43.19Q22.23 43.83 22.23 46.18Q22.23 48.58 23.14 50.27Q24.05 51.96 27.04 52.68L35.1 54.62Q44.2 56.77 48.88 61.42Q53.56 66.07 53.56 75.03Q53.56 75.88 53.56 76.82Q53.56 77.77 53.56 78.68Q53.56 90.77 47.64 96.03Q41.73 101.3 27.95 101.3Z M81.78 101.3Q73.72 101.3 69.33 96.19Q64.94 91.09 64.36 79.33Q64.23 76.27 64.16 71.36Q64.1 66.46 64.1 61.0Q64.1 55.54 64.16 50.63Q64.23 45.72 64.36 42.66Q64.94 30.84 69.46 25.77Q73.98 20.70 82.03 20.70Q88.21 20.70 91.17 23.23Q94.13 25.76 96.86 30.45H99.59V-4.0H119.09V100.0H99.59V91.55H96.86Q94.13 96.23 91.04 98.76Q87.95 101.3 81.78 101.3ZM89.84 87.13Q92.50 87.13 95.46 85.60Q98.42 84.07 99.59 81.53V40.46Q98.42 37.92 95.46 36.39Q92.50 34.87 89.84 34.87Q86.85 34.87 85.45 36.36Q84.05 37.86 83.86 40.98Q83.53 46.63 83.43 54.04Q83.34 61.45 83.43 68.70Q83.53 75.95 83.86 81.02Q84.05 84.14 85.45 85.63Q86.85 87.13 89.84 87.13Z M169.15 101.3Q163.04 101.3 160.05 98.76Q157.06 96.23 154.33 91.55H152.25V100.0H132.75V-4.0H152.25V30.45H155.63Q158.36 25.76 161.35 23.23Q164.34 20.70 170.45 20.70Q178.57 20.70 182.73 25.77Q186.89 30.84 187.48 42.66Q187.61 45.72 187.70 50.63Q187.80 55.54 187.80 61.0Q187.80 66.46 187.70 71.36Q187.61 76.27 187.48 79.33Q186.89 91.09 182.08 96.19Q177.27 101.3 169.15 101.3ZM162.0 87.13Q165.05 87.13 166.42 85.63Q167.78 84.14 167.98 81.02Q168.24 77.18 168.37 72.11Q168.5 67.04 168.5 61.45Q168.5 55.86 168.37 50.53Q168.24 45.20 167.98 40.98Q167.78 37.86 166.42 36.36Q165.05 34.87 162.0 34.87Q159.4 34.87 156.41 36.39Q153.42 37.92 152.25 40.46V81.53Q153.42 84.07 156.41 85.60Q159.4 87.13 162.0 87.13Z"/><path fill="#E5482B" d="M195.74 100.0 209.13 58.66 196.00 22.0H214.85L219.66 38.12L220.44 50.86H224.08L224.86 38.12L229.54 22.0H248.39L235.39 59.05L248.65 100.0H229.80L224.86 80.63L224.08 64.9H220.44L219.66 80.63L214.59 100.0Z"/></svg>
+    </a>
+    <nav aria-label="Sections">
+      <a href="#boundaries">Boundaries</a>
+      <a href="#session">A session</a>
+      <a href="#tests">Tests</a>
+      <a href="#toolbox">Toolbox</a>
+      <a href="#limits">Limits</a>
+      <a href="#install">Install</a>
+      <a class="repo" href="https://github.com/step1ncode/sdbx">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="top" class="wrap hero">
+    <div>
+      <h1>A microVM you detonate malware in, then destroy.</h1>
+      <p class="lede">sdbx runs each sample in a jailed Firecracker microVM on Ubuntu. You reach it over SSH, it reaches nothing, and the VM, its disk and its network device are gone when you finish.</p>
+      <div class="actions">
+        <a class="btn" href="https://github.com/step1ncode/sdbx#readme">Read the guide on GitHub</a>
+        <a href="#install">Install in three steps</a>
+      </div>
+    </div>
+
+    <div>
+      <div class="layers" role="img" aria-label="Containment layers, outermost first: the Ubuntu host; nftables rules on the TAP device; the jail; KVM and the Firecracker VMM; the untrusted guest running the sample. A connection attempt from the guest is dropped at the nftables layer.">
+        <div class="layer l-host"><div class="tag"><b>Host</b> <span>Ubuntu 26.04, the trusted computing base</span></div>
+          <div class="layer l-net"><div class="tag"><b>nftables on the TAP device</b> <span>tcp/22 in, nothing out</span></div>
+            <div class="layer l-jail"><div class="tag"><b>Jail</b> <span>chroot, PID namespace, seccomp, uid sdbx</span></div>
+              <div class="layer l-vmm"><div class="tag"><b>KVM + Firecracker</b> <span>virtio block, net, rng</span></div>
+                <div class="layer l-guest">
+                  <strong>Guest, untrusted</strong>
+                  <small>Throwaway disk, no kernel modules</small>
+                  <code>./sample.bin &nbsp;# as root</code>
+                  <span class="egress" aria-hidden="true"></span>
+                </div>
+              </div>
+            </div>
+            <div class="egress-note" aria-hidden="true">dropped, counted, logged</div>
+          </div>
+        </div>
+      </div>
+      <p class="diagram-foot"><b>Each outline is a boundary the sample has to break.</b> Its connection attempts leave the guest and stop at the host's packet filter, where they are captured for your report.</p>
+    </div>
+  </main>
+</div>
+
+<section class="premise">
+  <div class="wrap">
+    <blockquote>The guest is assumed to be compromised, as root, <em>from the first second.</em></blockquote>
+    <ul class="three">
+      <li><h3>Nothing inside the guest is relied upon</h3><p>No firewall, agent or hardening in the guest counts as a control. A sample running as root removes them, so every control sits outside.</p></li>
+      <li><h3>The route out leads nowhere</h3><p>The guest has a default route and a resolver. Both point at the host, which counts, logs, captures and drops the packets. You see what a sample tries to contact without it making contact.</p></li>
+      <li><h3>The used disk never touches the host</h3><p>The guest disk is never mounted on the host after it has run. Artefacts leave over SSH, pulled by the host, and the disk is deleted.</p></li>
+    </ul>
+  </div>
+</section>
+
+<section id="boundaries">
+  <div class="wrap">
+    <div class="intro">
+      <h2>Five boundaries, all outside the guest</h2>
+      <p>Each one is enforced by a component you already know how to audit: KVM, the Firecracker jailer, systemd and nftables. sdbx adds about 600 lines of shell around them.</p>
+    </div>
+    <table class="bounds">
+      <thead><tr><th scope="col">Boundary</th><th scope="col">Enforced by</th><th scope="col">What it stops</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Guest to VMM</th><td data-h="Enforced by">KVM and Firecracker's minimal device model: virtio block, net and rng</td><td data-h="Stops">Guest code touching host memory or devices</td></tr>
+        <tr><th scope="row">VMM to host</th><td data-h="Enforced by">The jailer: chroot and <code>pivot_root</code>, PID namespace, unprivileged uid, seccomp filters, no API socket</td><td data-h="Stops">A VMM escape acting as root or seeing the host filesystem</td></tr>
+        <tr><th scope="row">Resources</th><td data-h="Enforced by">systemd cgroup v2 limits (<code>MemoryMax</code>, <code>CPUQuota</code>, <code>TasksMax</code>) and virtio rate limiters</td><td data-h="Stops">A sample starving the host of memory, CPU, disk or network</td></tr>
+        <tr><th scope="row">Network</th><td data-h="Enforced by">nftables table <code>inet sdbx</code> on the TAP devices</td><td data-h="Stops">Any guest-initiated connection, to the host or through it</td></tr>
+        <tr><th scope="row">Persistence</th><td data-h="Enforced by">Read-only golden image, throwaway copy per start</td><td data-h="Stops">Anything surviving from one analysis to the next</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="session">
+  <div class="wrap">
+    <div class="intro">
+      <h2>One analysis, start to finish</h2>
+      <p>One command drives the whole lifecycle. Analysts do not need root on the host: they connect through it with <code>ProxyJump</code> and their own key.</p>
+    </div>
+    <div class="two">
+      <figure>
+        <pre class="term" tabindex="0"><span class="c"># on the host</span>
+<span class="a">$</span> sudo sdbx up 0                 <span class="c"># fresh VM, waits for SSH</span>
+<span class="a">$</span> sudo sdbx put 0 ./sample.bin   <span class="c"># lands in /root/samples/</span>
+<span class="a">$</span> sudo sdbx pcap 0 case-42.pcap  <span class="c"># capture what it tries to reach</span>
+<span class="a">$</span> sudo sdbx ssh 0                <span class="c"># root shell in the guest</span>
+<span class="a">$</span> sudo sdbx get 0 /root/samples/report.json ./case-42/
+<span class="a">$</span> sudo sdbx down 0               <span class="c"># VM, disk and TAP are destroyed</span></pre>
+        <figcaption>Up to eight sandboxes run side by side, each on its own point-to-point subnet.</figcaption>
+      </figure>
+      <figure>
+        <pre class="term" tabindex="0"><span class="s">         _ _
+ ___  __| | |____  __
+/ __|/ _` | '_ \ \/ /
+\__ \ (_| | |_) &gt;  &lt;
+|___/\__,_|_.__/_/\_\</span>
+ -- r2 says "invalid address". The sandbox says "invalid internet".
+
+ samples: ~/samples   tools: sdbx-tools   network: none, by design
+
+<span class="ok">[0x00000000]</span> <span class="a">sandbox</span>:~&gt; r2 -A samples/sample.bin</pre>
+        <figcaption>In the guest, the prompt's "address" is the exit status of the last command: green for 0, red otherwise.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section id="tests">
+  <div class="wrap">
+    <div class="intro">
+      <h2>Claims you can test on your own host</h2>
+      <p>The guide ends with acceptance tests that state their expected result. Run them after installing, and again after every kernel, Firecracker or image change.</p>
+    </div>
+    <ul class="checks">
+      <li><div><h3>The guest cannot reach the host</h3></div><pre>sdbx ssh 0 'timeout 5 bash -c "&lt;/dev/tcp/172.16.42.1/22" &amp;&amp; echo REACHED || echo blocked'
+<span class="expect">blocked</span></pre></li>
+      <li><div><h3>The guest cannot reach the internet</h3></div><pre>sdbx ssh 0 'timeout 5 bash -c "&lt;/dev/tcp/1.1.1.1/443" &amp;&amp; echo REACHED || echo blocked'
+<span class="expect">blocked</span></pre></li>
+      <li><div><h3>Both attempts are on record</h3></div><pre>journalctl -k -g 'sdbx guest drop' -n 5
+<span class="expect">the two attempts above are logged</span></pre></li>
+      <li><div><h3>The VMM runs unprivileged</h3></div><pre>ps -o user=,pid=,args= -C firecracker
+<span class="expect">user sdbx, --id sdbx-0</span></pre></li>
+      <li><div><h3>Nothing survives a restart</h3></div><pre>sdbx ssh 0 'touch /root/marker'; sdbx down 0 &amp;&amp; sdbx up 0
+sdbx ssh 0 'ls /root/marker'
+<span class="expect">No such file or directory</span></pre></li>
+    </ul>
+    <div class="note">
+      <p><strong>Check compatibility before relying on it.</strong> Firecracker v1.18 validates host kernels 5.10, 6.1 and 6.18. Ubuntu 26.04 ships Linux 7.0, which is outside that list, so the acceptance tests are the evidence that counts on your host. Firecracker and its jailer are pinned to v1.18.0 and checked against three checksums before they are installed.</p>
+    </div>
+  </div>
+</section>
+
+<section id="toolbox">
+  <div class="wrap">
+    <div class="intro">
+      <h2>84 tools, already inside</h2>
+      <p>The guest has no network, so every tool has to be in the image. The build fails if one of these commands is missing, and <code>sdbx-tools</code> lists them in the guest.</p>
+    </div>
+    <dl class="tools">
+      <div class="tool-row"><dt>Reverse engineering <span class="n">17</span></dt><dd><code>r2</code> <code>rabin2</code> <code>rasm2</code> <code>radiff2</code> <code>gdb</code> <code>gdbserver</code> <code>objdump</code> <code>readelf</code> <code>nm</code> <code>strings</code> <code>eu-readelf</code> <code>patchelf</code> <code>nasm</code> <code>ndisasm</code> <code>cstool</code> <code>checksec</code> <code>upx</code></dd></div>
+      <div class="tool-row"><dt>PE, MSI and Office <span class="n">9</span></dt><dd><code>readpe</code> <code>pescan</code> <code>pesec</code> <code>osslsigncode</code> <code>msiextract</code> <code>innoextract</code> <code>olevba</code> <code>oleid</code> <code>rtfobj</code></dd></div>
+      <div class="tool-row"><dt>Triage <span class="n">16</span></dt><dd><code>file</code> <code>xxd</code> <code>hexdump</code> <code>hexedit</code> <code>hexyl</code> <code>yara</code> <code>ssdeep</code> <code>hashdeep</code> <code>sha256sum</code> <code>binwalk</code> <code>exiftool</code> <code>exiv2</code> <code>qpdf</code> <code>pdftotext</code> <code>jq</code> <code>rg</code></dd></div>
+      <div class="tool-row"><dt>Dynamic analysis <span class="n">10</span></dt><dd><code>strace</code> <code>ltrace</code> <code>inotifywait</code> <code>lsof</code> <code>ss</code> <code>ps</code> <code>pstree</code> <code>pidstat</code> <code>unhide</code> <code>chkrootkit</code></dd></div>
+      <div class="tool-row"><dt>Disk and artefact forensics <span class="n">17</span></dt><dd><code>fls</code> <code>icat</code> <code>mmls</code> <code>fsstat</code> <code>tsk_recover</code> <code>foremost</code> <code>scalpel</code> <code>photorec</code> <code>ewfinfo</code> <code>affinfo</code> <code>dc3dd</code> <code>sqlite3</code> <code>hivexsh</code> <code>evtxexport</code> <code>regfexport</code> <code>pffexport</code> <code>vol</code></dd></div>
+      <div class="tool-row"><dt>Network <span class="n">5</span></dt><dd><code>tcpdump</code> <code>tshark</code> <code>ngrep</code> <code>nc</code> <code>socat</code></dd></div>
+      <div class="tool-row"><dt>Archives <span class="n">10</span></dt><dd><code>unzip</code> <code>zip</code> <code>7z</code> <code>cabextract</code> <code>unar</code> <code>zstd</code> <code>xz</code> <code>lz4</code> <code>cpio</code> <code>unsquashfs</code></dd></div>
+    </dl>
+    <p class="after">Versions are those of Ubuntu 24.04. oletools and Volatility 3 come from PyPI, which is a second supply chain you can pin or switch off. Ghidra, capa, FLOSS and YARA rule sets are not included: copy them in with <code>sdbx put</code> or add them to the image.</p>
+  </div>
+</section>
+
+<section id="limits" class="limits">
+  <div class="wrap">
+    <div class="intro">
+      <h2>What it does not do</h2>
+      <p>Decide with these in front of you. The <a href="https://github.com/step1ncode/sdbx#limits-and-options">guide</a> lists the options for each.</p>
+    </div>
+    <ul class="limit-list">
+      <li><h3>Linux samples only</h3><p>Windows and macOS samples can be triaged statically but not executed. Module loading is disabled at boot, so LKM rootkits will not run.</p></li>
+      <li><h3>The sandbox is detectable</h3><p>The hypervisor CPUID bit, virtio devices and a silent network are visible to evasive samples.</p></li>
+      <li><h3>No simulated internet</h3><p>With egress dropped, a sample waiting for its C2 stalls. A fake DNS and HTTP responder is the natural next step and is not included.</p></li>
+      <li><h3>The guest kernel is an unsigned CI build</h3><p>The checksum pin protects against change, not against the origin. For a stricter chain, build the kernel yourself.</p></li>
+      <li><h3>A shared host is a weaker host</h3><p>The sandbox shares CPU caches and a kernel with everything else on the machine. Use a dedicated host, disable SMT and KSM, and keep microcode current.</p></li>
+      <li><h3>One account for all VMMs</h3><p>Upstream recommends a distinct uid per microVM. With several concurrent sandboxes, derive the uid from the slot number.</p></li>
+    </ul>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <div class="intro">
+      <h2>Install in three steps</h2>
+      <p>You need Ubuntu 26.04 on x86_64 with <code>/dev/kvm</code>, and outbound HTTPS at build time only. Both scripts can be re-run safely.</p>
+    </div>
+    <ol class="steps">
+      <li><div><h3>Prepare the host</h3><p>Installs the verified Firecracker and jailer, the guest kernel, the nftables rules and the systemd units, under an unprivileged account.</p></div>
+<pre>git clone https://github.com/step1ncode/sdbx.git &amp;&amp; cd sdbx
+sudo ./scripts/sdbx-host-setup.sh</pre></li>
+      <li><div><h3>Say who may log in</h3><p>One SSH public key per line. Guests accept keys only; root has no password.</p></div>
+<pre>sudoedit /etc/sdbx/authorized_keys</pre></li>
+      <li><div><h3>Build the golden image</h3><p>A few minutes with debootstrap. Each sandbox starts from a fresh copy of it.</p></div>
+<pre>sudo ./scripts/sdbx-build-image.sh
+sudo sdbx up 0</pre></li>
+    </ol>
+    <p class="cta"><a class="btn" href="https://github.com/step1ncode/sdbx#readme">Read the guide on GitHub</a></p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p>sdbx, step in sandbox, by step1n. Not affiliated with the Firecracker project.</p>
+    <p><a href="https://github.com/step1ncode/sdbx">Source</a> &nbsp; <a href="https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md">Firecracker jailer</a> &nbsp; <a href="https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md">Production host setup</a> &nbsp; <a href="https://github.com/firecracker-microvm/firecracker/blob/main/docs/kernel-policy.md">Kernel policy</a></p>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# sdbx - lifecycle of jailed Firecracker sandboxes (one "slot" = one microVM).
+# Installed as /usr/local/sbin/sdbx by sdbx-host-setup.sh.
+set -euo pipefail
+
+CONF=/etc/sdbx/sdbx.conf
+KEYS=/etc/sdbx/keys
+FIRECRACKER=/usr/local/bin/firecracker
+JAILER=/usr/local/bin/jailer
+
+die()  { echo "sdbx: $*" >&2; exit 1; }
+info() { echo "sdbx: $*"; }
+
+usage() {
+	cat <<'EOF'
+Usage: sdbx <command> [slot] [args]
+
+  up <slot>                 start a fresh sandbox and wait for SSH
+  down <slot>               stop the sandbox and destroy its disk
+  status                    list slots, state and guest address
+  ssh <slot> [command]      open a root shell (or run a command) in the guest
+  put <slot> <file>...      copy files into /root/samples/ in the guest
+  get <slot> <path> <dir>   copy a guest path into a host directory
+  pcap <slot> <file.pcap>   capture everything the guest sends, until Ctrl-C
+  console <slot>            boot in the foreground with the serial console
+                            (boot debugging only, no cgroup limits)
+
+A slot is an integer from 0 to MAX_SLOTS-1 (see /etc/sdbx/sdbx.conf).
+EOF
+}
+
+need_root() { [[ $EUID -eq 0 ]] || die "this command needs root (use sudo)"; }
+
+load_conf() {
+	[[ -r $CONF ]] || die "$CONF not found; run sdbx-host-setup.sh first"
+	# shellcheck source=/dev/null
+	. "$CONF"
+	IMAGES="$SDBX_STATE/images"
+}
+
+# Derive every per-slot name and address from the slot number.
+slot_vars() {
+	local n=${1:-}
+	[[ $n =~ ^[0-9]+$ ]] || die "slot must be a number"
+	n=$((10#$n))
+	(( n < MAX_SLOTS && n < 64 )) || die "slot must be between 0 and $((MAX_SLOTS - 1))"
+	SLOT=$n
+	ID="sdbx-$n"
+	UNIT="sdbx@$n.service"
+	TAP="sdbx-tap$n"
+	HOST_IP="$NET_PREFIX.$((4 * n + 1))"
+	GUEST_IP="$NET_PREFIX.$((4 * n + 2))"
+	JAIL="$JAIL_BASE/firecracker/$ID"
+	ROOT="$JAIL/root"
+	MNT="/run/sdbx/mnt-$n"
+	# Locally administered MAC that encodes the guest IPv4 address.
+	local o1 o2 o3 o4
+	IFS=. read -r o1 o2 o3 o4 <<<"$GUEST_IP"
+	MAC=$(printf '06:00:%02X:%02X:%02X:%02X' "$o1" "$o2" "$o3" "$o4")
+}
+
+ssh_opts() {
+	SSH_OPTS=(
+		-i "$KEYS/ops_ed25519" -o IdentitiesOnly=yes
+		-o UserKnownHostsFile=/etc/sdbx/known_hosts -o GlobalKnownHostsFile=/dev/null
+		-o HostKeyAlias=sdbx-guest -o StrictHostKeyChecking=yes
+		-o ForwardAgent=no -o ForwardX11=no -o ConnectTimeout=5
+	)
+}
+
+# Print the PID of this slot's VMM if it is alive. The command line is checked
+# so that a recycled PID is never mistaken for it.
+vmm_pid() {
+	local pid
+	[[ -f $ROOT/firecracker.pid ]] || return 1
+	pid=$(<"$ROOT/firecracker.pid")
+	[[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 1
+	tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- "--id $ID " || return 1
+	echo "$pid"
+}
+
+# Kill a leftover VMM for this slot and remove every per-instance resource.
+remove_instance() {
+	local pid
+	if pid=$(vmm_pid); then kill -KILL "$pid" 2>/dev/null || true; fi
+	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT"; fi
+	rmdir "$MNT" 2>/dev/null || true
+	ip link del "$TAP" 2>/dev/null || true
+	if [[ -d $JAIL ]]; then rm -rf --one-file-system "$JAIL"; fi
+}
+
+# Build everything one instance needs: disk copy, keys, TAP, VM config.
+prepare() {
+	need_root
+	slot_vars "${1:-}"
+	local console=${2:-no} boot limit
+
+	[[ -c /dev/kvm ]] || die "/dev/kvm is missing (KVM not available)"
+	[[ -s $IMAGES/vmlinux ]] || die "no guest kernel; run sdbx-host-setup.sh"
+	[[ -s $IMAGES/rootfs.ext4 ]] || die "no golden image; run sdbx-build-image.sh"
+	[[ -s $KEYS/ops_ed25519.pub ]] || die "no operations key; run sdbx-host-setup.sh"
+	# Fail closed: never start a guest without its isolation rules.
+	nft list table inet sdbx >/dev/null 2>&1 ||
+		die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
+
+	# Refuse a memory ceiling below guest RAM: the VMM would be OOM-killed.
+	if [[ -n ${INVOCATION_ID:-} ]]; then
+		limit=$(systemctl show -p MemoryMax --value "$UNIT")
+		if [[ $limit =~ ^[0-9]+$ ]] && (( limit < (MEM_MIB + 256) * 1048576 )); then
+			die "MemoryMax of $UNIT is below MEM_MIB + 256 MiB; fix sdbx@.service"
+		fi
+	fi
+
+	remove_instance
+	install -d -m 0755 -o root -g root "$JAIL_BASE" "$JAIL_BASE/firecracker" "$JAIL"
+	install -d -m 0700 -o root -g root "$ROOT" /run/sdbx "$MNT"
+
+	# Guest kernel (read-only) and a throwaway copy of the golden image.
+	cp --reflink=auto "$IMAGES/vmlinux" "$ROOT/vmlinux"
+	chmod 0444 "$ROOT/vmlinux"
+	cp --reflink=auto --sparse=always "$IMAGES/rootfs.ext4" "$ROOT/rootfs.ext4"
+	chown "$SDBX_USER:$SDBX_USER" "$ROOT/rootfs.ext4"
+	chmod 0600 "$ROOT/rootfs.ext4"
+
+	# Authorised SSH keys are injected before first boot, while the copy is
+	# still trusted. The disk is never mounted on the host after it has run.
+	mount -o loop,nosuid,nodev,noexec "$ROOT/rootfs.ext4" "$MNT"
+	install -d -m 0700 "$MNT/root/.ssh"
+	cat "$KEYS/ops_ed25519.pub" /etc/sdbx/authorized_keys >"$MNT/root/.ssh/authorized_keys"
+	chmod 0600 "$MNT/root/.ssh/authorized_keys"
+	umount "$MNT"
+	rmdir "$MNT"
+
+	# Point-to-point TAP, usable only by the VMM account, IPv4 only.
+	ip tuntap add dev "$TAP" mode tap user "$SDBX_USER"
+	{ echo 1 >"/proc/sys/net/ipv6/conf/$TAP/disable_ipv6"; } 2>/dev/null || true
+	ip addr add "$HOST_IP/30" dev "$TAP"
+	ip link set dev "$TAP" up
+
+	# The guest gets a default route and a resolver that both point at the
+	# host, where everything is captured and dropped: samples reveal what
+	# they try to reach, and reach nothing.
+	boot="reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce net.ifnames=0"
+	if [[ $console == console ]]; then
+		boot+=" console=ttyS0"
+	else
+		boot+=" quiet 8250.nr_uarts=0"
+	fi
+	boot+=" ip=$GUEST_IP::$HOST_IP:255.255.255.252:sdbx:eth0:off:$HOST_IP"
+
+	jq -n \
+		--arg boot "$boot" --arg mac "$MAC" --arg tap "$TAP" \
+		--argjson vcpus "$VCPUS" --argjson mem "$MEM_MIB" \
+		--argjson net "$NET_BYTES_PER_SEC" --argjson disk "$DISK_BYTES_PER_SEC" '
+		{
+		  "boot-source": { kernel_image_path: "/vmlinux", boot_args: $boot },
+		  "drives": [ {
+		    drive_id: "rootfs", path_on_host: "/rootfs.ext4",
+		    is_root_device: true, is_read_only: false,
+		    cache_type: "Unsafe", io_engine: "Sync",
+		    rate_limiter: { bandwidth: { size: $disk, refill_time: 1000 } }
+		  } ],
+		  "machine-config": { vcpu_count: $vcpus, mem_size_mib: $mem, smt: false },
+		  "network-interfaces": [ {
+		    iface_id: "eth0", guest_mac: $mac, host_dev_name: $tap,
+		    rx_rate_limiter: { bandwidth: { size: $net, refill_time: 1000 } },
+		    tx_rate_limiter: { bandwidth: { size: $net, refill_time: 1000 } }
+		  } ],
+		  "entropy": {}
+		}' >"$ROOT/vm.json"
+	chmod 0444 "$ROOT/vm.json"
+}
+
+# Start the jailer. Paths after "--" are seen from inside the jail, whose root
+# is $ROOT.
+#   supervise  (systemd unit) start the VMM in its own PID namespace, then stay
+#              in the foreground until it exits.
+#   foreground (sdbx console) replace this process with the VMM.
+launch() {
+	need_root
+	slot_vars "${1:-}"
+	local mode=${2:-supervise} cg args vmm pid
+	args=(
+		--id "$ID"
+		--exec-file "$FIRECRACKER"
+		--uid "$(id -u "$SDBX_USER")" --gid "$(id -g "$SDBX_USER")"
+		--chroot-base-dir "$JAIL_BASE"
+		--cgroup-version 2
+		--resource-limit no-file=1024
+	)
+	# Stay in the cgroup we were started in (the systemd unit's cgroup, where
+	# the limits are set) instead of the jailer's default "firecracker" one.
+	cg=$(sed -n 's|^0::/||p' /proc/self/cgroup)
+	if [[ -n $cg ]]; then args+=(--parent-cgroup "$cg"); fi
+	vmm=(--config-file /vm.json --no-api
+		--log-path /firecracker.log --level Warning --show-level)
+
+	if [[ $mode == foreground ]]; then
+		exec "$JAILER" "${args[@]}" -- "${vmm[@]}"
+	fi
+
+	# With --new-pid-ns the jailer forks the VMM, records its PID and exits.
+	"$JAILER" "${args[@]}" --new-pid-ns -- "${vmm[@]}" </dev/null ||
+		die "the jailer failed to start the VMM for $ID"
+	pid=$(vmm_pid) || die "the VMM for $ID exited at startup (its log follows)"
+	while [[ $(vmm_pid) == "$pid" ]]; do sleep 1; done
+	info "the VMM for $ID has exited"
+}
+
+cleanup() {
+	need_root
+	slot_vars "${1:-}"
+	# Keep the VMM log of the last run of each slot: the jail is about to go.
+	if [[ -s $ROOT/firecracker.log ]]; then
+		install -d -m 0750 -o root -g adm /var/log/sdbx
+		install -m 0640 -o root -g adm "$ROOT/firecracker.log" "/var/log/sdbx/$ID.log"
+		echo "VMM log for $ID (kept in /var/log/sdbx/$ID.log):"
+		tail -n 40 "$ROOT/firecracker.log"
+	fi
+	remove_instance
+}
+
+# Explain a failed start on the terminal instead of sending the operator away.
+start_failed() {
+	echo "sdbx: $1" >&2
+	echo "--- $UNIT: result=$(systemctl show -p Result --value "$UNIT"), last journal lines:" >&2
+	journalctl -u "$UNIT" -n 25 --no-pager -o cat >&2 || true
+	echo "--- to watch the guest boot on its serial console: sudo sdbx console $SLOT" >&2
+	exit 1
+}
+
+up() {
+	need_root
+	slot_vars "${1:-}"
+	systemctl is-active -q "$UNIT" && die "slot $SLOT is already running"
+	systemctl reset-failed "$UNIT" 2>/dev/null || true
+	systemctl start "$UNIT" || start_failed "slot $SLOT could not be started"
+	for _ in {1..120}; do
+		if timeout 1 bash -c "exec 3<>/dev/tcp/$GUEST_IP/22" 2>/dev/null; then
+			info "slot $SLOT is up: guest $GUEST_IP, host side $HOST_IP on $TAP"
+			info "connect with: sdbx ssh $SLOT"
+			return 0
+		fi
+		systemctl is-active -q "$UNIT" || start_failed "the VM of slot $SLOT stopped while booting"
+		sleep 0.5
+	done
+	start_failed "the VM of slot $SLOT is running but SSH did not answer"
+}
+
+down() {
+	need_root
+	slot_vars "${1:-}"
+	systemctl stop "$UNIT"
+	info "slot $SLOT stopped; its disk and TAP were destroyed"
+}
+
+status() {
+	local n state
+	printf '%-5s %-10s %-16s %s\n' SLOT STATE GUEST TAP
+	for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
+		slot_vars "$n"
+		state=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+		printf '%-5s %-10s %-16s %s\n' "$n" "${state:-unknown}" "$GUEST_IP" "$TAP"
+	done
+}
+
+guest_ssh() {
+	need_root
+	slot_vars "${1:-}"
+	shift
+	ssh_opts
+	exec ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
+}
+
+put() {
+	need_root
+	slot_vars "${1:-}"
+	shift
+	(( $# >= 1 )) || die "usage: sdbx put <slot> <file>..."
+	ssh_opts
+	scp "${SSH_OPTS[@]}" -- "$@" "root@$GUEST_IP:/root/samples/"
+}
+
+get() {
+	need_root
+	slot_vars "${1:-}"
+	(( $# == 3 )) || die "usage: sdbx get <slot> <guest-path> <host-dir>"
+	[[ -d $3 ]] || die "$3 is not a directory"
+	ssh_opts
+	umask 077
+	scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$3/"
+	info "copied to $3 - treat it as hostile: do not open or run it on this host"
+}
+
+pcap() {
+	need_root
+	slot_vars "${1:-}"
+	(( $# == 2 )) || die "usage: sdbx pcap <slot> <file.pcap>"
+	ip link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
+	exec tcpdump -n -i "$TAP" -w "$2"
+}
+
+console() {
+	need_root
+	slot_vars "${1:-}"
+	systemctl is-active -q "$UNIT" && die "slot $SLOT is running; stop it first"
+	prepare "$SLOT" console
+	trap 'remove_instance' EXIT
+	info "booting $ID in the foreground; stop it from another terminal with:"
+	info "  sudo pkill -KILL -f -- '--id $ID '"
+	"$0" _launch "$SLOT" foreground || true
+}
+
+main() {
+	local cmd=${1:-}
+	shift || true
+	case $cmd in
+	-h | --help | help | "") usage; exit 0 ;;
+	esac
+	load_conf
+	case $cmd in
+	up) up "$@" ;;
+	down) down "$@" ;;
+	status) status ;;
+	ssh) guest_ssh "$@" ;;
+	put) put "$@" ;;
+	get) get "$@" ;;
+	pcap) pcap "$@" ;;
+	console) console "$@" ;;
+	_prepare) prepare "$@" ;;
+	_launch) launch "$@" ;;
+	_cleanup) cleanup "$@" ;;
+	*) usage >&2; exit 2 ;;
+	esac
+}
+
+main "$@"

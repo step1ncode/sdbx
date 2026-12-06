@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="sdbx">
+  <rect width="256" height="256" rx="40" fill="#0F1F29"/>
+  <rect x="34" y="34" width="188" height="188" rx="18" fill="none" stroke="#F2A900" stroke-width="12" stroke-dasharray="34 22"/>
+  <path fill="#E5482B" d="M90.33 176.0 109.90 115.58 90.71 62.0H118.26L125.29 85.56L126.43 104.17H131.75L132.89 85.56L139.73 62.0H167.28L148.28 116.15L167.66 176.0H140.11L132.89 147.69L131.75 124.7H126.43L125.29 147.69L117.88 176.0Z"/>
+</svg>
