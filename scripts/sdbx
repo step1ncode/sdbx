@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+# sdbx - lifecycle of jailed Firecracker sandboxes (one "slot" = one microVM).
+# Installed as /usr/local/sbin/sdbx by sdbx-host-setup.sh.
+set -euo pipefail
+# Never inherit a search path or a umask from the caller's environment.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+
+SDBX_VERSION=0.4.0
+CONF=/etc/sdbx/sdbx.conf
+KEYS=/etc/sdbx/keys
+ALLOWLIST=/etc/sdbx/egress.allow
+EGRESS_RUN=/run/sdbx-egress
+EGRESS_USER=sdbx-egress
+EGRESS_PORT=3128
+TINYPROXY=/usr/bin/tinyproxy
+FIRECRACKER=/usr/local/bin/firecracker
+JAILER=/usr/local/bin/jailer
+
+die()  { echo "sdbx: $*" >&2; exit 1; }
+info() { echo "sdbx: $*"; }
+
+usage() {
+	cat <<'EOF'
+Usage: sdbx <command> [slot] [args]
+
+  up <slot> [--egress]      start a fresh sandbox and wait for SSH. With --egress
+                            the guest may reach the HTTPS hosts listed in
+                            /etc/sdbx/egress.allow through a filtering proxy;
+                            without it the guest reaches nothing
+  down <slot>               stop the sandbox and destroy its disk
+  status                    list slots, state and guest address
+  ssh <slot> [command]      open a root shell (or run a command) in the guest
+  put <slot> <file>...      copy files into /root/samples/ in the guest
+  get <slot> <path> <dir>   copy a guest path into a host directory
+  pcap <slot> <file.pcap>   capture everything the guest sends, until Ctrl-C
+  console <slot>            boot in the foreground with the serial console
+                            (boot debugging only, no cgroup limits)
+  version                   print the sdbx version
+
+A slot is an integer from 0 to MAX_SLOTS-1 (see /etc/sdbx/sdbx.conf).
+EOF
+}
+
+need_root() { [[ $EUID -eq 0 ]] || die "this command needs root (use sudo)"; }
+
+# Files that decide what root does must belong to root and be writable by
+# nobody else.
+trusted_file() {
+	local f=$1 owner mode
+	[[ -f $f && ! -L $f ]] || die "$f is missing or is not a regular file"
+	owner=$(stat -c %u "$f")
+	mode=$(stat -c %a "$f")
+	[[ $owner == 0 ]] || die "$f must be owned by root"
+	(( (8#$mode & 8#022) == 0 )) || die "$f must not be writable by group or others (chmod go-w)"
+}
+
+load_conf() {
+	[[ -r $CONF ]] || die "$CONF not found; run sdbx-host-setup.sh first"
+	if [[ $EUID -eq 0 ]]; then trusted_file "$CONF"; fi
+	# shellcheck source=/dev/null
+	. "$CONF"
+	IMAGES="$SDBX_STATE/images"
+	# These values end up in addresses, rules and command lines.
+	[[ $NET_PREFIX =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "NET_PREFIX must look like 172.16.42"
+	[[ $MAX_SLOTS =~ ^[0-9]+$ && $VCPUS =~ ^[0-9]+$ && $MEM_MIB =~ ^[0-9]+$ ]] ||
+		die "MAX_SLOTS, VCPUS and MEM_MIB must be numbers"
+	[[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ ]] || die "SDBX_USER is not a valid account name"
+	[[ $JAIL_BASE == /* && $SDBX_STATE == /* ]] || die "JAIL_BASE and SDBX_STATE must be absolute paths"
+}
+
+# Derive every per-slot name and address from the slot number.
+slot_vars() {
+	local n=${1:-}
+	[[ $n =~ ^[0-9]+$ ]] || die "slot must be a number"
+	n=$((10#$n))
+	(( n < MAX_SLOTS && n < 64 )) || die "slot must be between 0 and $((MAX_SLOTS - 1))"
+	SLOT=$n
+	ID="sdbx-$n"
+	UNIT="sdbx@$n.service"
+	TAP="sdbx-tap$n"
+	HOST_IP="$NET_PREFIX.$((4 * n + 1))"
+	GUEST_IP="$NET_PREFIX.$((4 * n + 2))"
+	JAIL="$JAIL_BASE/firecracker/$ID"
+	ROOT="$JAIL/root"
+	MNT="/run/sdbx/mnt-$n"
+	EGRESS_FLAG="/run/sdbx/slot-$n.egress"
+	EGRESS_UNIT="sdbx-egress@$n.service"
+	# Locally administered MAC that encodes the guest IPv4 address.
+	local o1 o2 o3 o4
+	IFS=. read -r o1 o2 o3 o4 <<<"$GUEST_IP"
+	MAC=$(printf '06:00:%02X:%02X:%02X:%02X' "$o1" "$o2" "$o3" "$o4")
+}
+
+# The SSH server at the other end is hostile. The client therefore ignores
+# every configuration file, accepts one pinned host key, offers one key, and
+# has every feature a server could abuse switched off.
+ssh_opts() {
+	SSH_OPTS=(
+		-F /dev/null
+		-i "$KEYS/ops_ed25519" -o IdentitiesOnly=yes
+		-o UserKnownHostsFile=/etc/sdbx/known_hosts -o GlobalKnownHostsFile=/dev/null
+		-o HostKeyAlias=sdbx-guest -o StrictHostKeyChecking=yes -o UpdateHostKeys=no
+		-o PasswordAuthentication=no -o KbdInteractiveAuthentication=no
+		-o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes
+		-o PermitLocalCommand=no -o ControlPath=none -o Tunnel=no
+		-o ConnectTimeout=5
+	)
+}
+
+# Print the PID of this slot's VMM if it is alive. The PID file lives in the
+# jail, where a compromised VMM can rewrite it: the PID is used only if that
+# process runs as the VMM account with this slot's id on its command line, so
+# the worst a forged file can do is point at the VMM itself.
+vmm_pid() {
+	local pid f=$ROOT/firecracker.pid
+	[[ -f $f && ! -L $f ]] || return 1
+	pid=$(head -c 16 "$f")
+	[[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 1
+	[[ $(stat -c %U "/proc/$pid" 2>/dev/null) == "$SDBX_USER" ]] || return 1
+	tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- "--id $ID " || return 1
+	echo "$pid"
+}
+
+# Close this slot's egress: its entry in the nftables set and its proxy files.
+egress_close() {
+	nft delete element inet sdbx egress "{ \"$TAP\" . $HOST_IP }" 2>/dev/null || true
+	rm -f "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
+}
+
+# Kill a leftover VMM for this slot and remove every per-instance resource.
+remove_instance() {
+	local pid
+	if pid=$(vmm_pid); then
+		kill -KILL "$pid" 2>/dev/null || true
+		for _ in {1..50}; do [[ -d /proc/$pid ]] || break; sleep 0.1; done
+	fi
+	egress_close
+	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT"; fi
+	rmdir "$MNT" 2>/dev/null || true
+	ip link del "$TAP" 2>/dev/null || true
+	if [[ -d $JAIL ]]; then rm -rf --one-file-system "$JAIL"; fi
+}
+
+tap_sysctl() {
+	echo "$2" >"/proc/sys/net/ipv4/conf/$TAP/$1" ||
+		die "could not set net.ipv4.conf.$TAP.$1=$2"
+}
+
+# The isolation rules are present: the table, and the chain that judges
+# everything a guest sends.
+rules_loaded() { nft list chain inet sdbx from_guest >/dev/null 2>&1; }
+
+# Build everything one instance needs: disk copy, keys, TAP, VM config.
+prepare() {
+	need_root
+	slot_vars "${1:-}"
+	local console=${2:-no} boot limit egress=no
+	if [[ -e $EGRESS_FLAG && $console != console ]]; then egress=yes; fi
+
+	[[ -c /dev/kvm ]] || die "/dev/kvm is missing (KVM not available)"
+	[[ -s $IMAGES/vmlinux ]] || die "no guest kernel; run sdbx-host-setup.sh"
+	[[ -s $IMAGES/rootfs.ext4 ]] || die "no golden image; run sdbx-build-image.sh"
+	[[ -s $KEYS/ops_ed25519.pub ]] || die "no operations key; run sdbx-host-setup.sh"
+	# Fail closed: never start a guest without its isolation rules.
+	rules_loaded ||
+		die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
+
+	# Refuse a memory ceiling below guest RAM: the VMM would be OOM-killed.
+	if [[ -n ${INVOCATION_ID:-} ]]; then
+		limit=$(systemctl show -p MemoryMax --value "$UNIT")
+		if [[ $limit =~ ^[0-9]+$ ]] && (( limit < (MEM_MIB + 256) * 1048576 )); then
+			die "MemoryMax of $UNIT is below MEM_MIB + 256 MiB; fix sdbx@.service"
+		fi
+	fi
+
+	remove_instance
+	install -d -m 0755 -o root -g root "$JAIL_BASE" "$JAIL_BASE/firecracker" "$JAIL"
+	install -d -m 0700 -o root -g root "$ROOT" /run/sdbx "$MNT"
+
+	# Guest kernel (read-only) and a throwaway copy of the golden image.
+	cp --reflink=auto "$IMAGES/vmlinux" "$ROOT/vmlinux"
+	chmod 0444 "$ROOT/vmlinux"
+	cp --reflink=auto --sparse=always "$IMAGES/rootfs.ext4" "$ROOT/rootfs.ext4"
+	chmod 0600 "$ROOT/rootfs.ext4"
+
+	# Authorised SSH keys are injected before first boot, while the copy is
+	# still trusted and still owned by root. The disk is handed to the VMM
+	# account only afterwards, and is never mounted on the host once it has run.
+	trusted_file /etc/sdbx/authorized_keys
+	mount -o loop,nosuid,nodev,noexec "$ROOT/rootfs.ext4" "$MNT"
+	install -d -m 0700 "$MNT/root/.ssh"
+	cat "$KEYS/ops_ed25519.pub" /etc/sdbx/authorized_keys >"$MNT/root/.ssh/authorized_keys"
+	chmod 0600 "$MNT/root/.ssh/authorized_keys"
+	if [[ $egress == yes ]]; then
+		# Egress slots: programs in the guest find the proxy in their
+		# environment (pam_env reads this file for every SSH session).
+		printf '%s=http://%s:%s\n' https_proxy "$HOST_IP" "$EGRESS_PORT" HTTPS_PROXY "$HOST_IP" "$EGRESS_PORT" \
+			http_proxy "$HOST_IP" "$EGRESS_PORT" HTTP_PROXY "$HOST_IP" "$EGRESS_PORT" >>"$MNT/etc/environment"
+	fi
+	umount "$MNT"
+	rmdir "$MNT"
+	chown "$SDBX_USER:$SDBX_USER" "$ROOT/rootfs.ext4"
+
+	# Point-to-point TAP, usable only by the VMM account, IPv4 only.
+	ip tuntap add dev "$TAP" mode tap user "$SDBX_USER"
+	{ echo 1 >"/proc/sys/net/ipv6/conf/$TAP/disable_ipv6"; } 2>/dev/null || true
+	# Kernel-level limits on this TAP that do not depend on the nftables
+	# table being loaded: never forward what arrives here, answer ARP only
+	# for the address configured here (nftables "inet" tables do not see
+	# ARP, and by default Linux answers for every local address, which lets
+	# a guest enumerate them), and ignore redirects and source routing.
+	# Source-address validation is done in sdbx.nft: a per-device rp_filter
+	# cannot be stricter than net.ipv4.conf.all.rp_filter, which is 2
+	# (loose) on Ubuntu.
+	tap_sysctl forwarding 0
+	tap_sysctl arp_ignore 1
+	tap_sysctl accept_redirects 0
+	tap_sysctl send_redirects 0
+	tap_sysctl accept_source_route 0
+	tap_sysctl proxy_arp 0
+	ip addr add "$HOST_IP/30" dev "$TAP"
+	ip link set dev "$TAP" up
+
+	# The guest gets a default route and a resolver that both point at the
+	# host, where everything is captured and dropped: samples reveal what
+	# they try to reach, and reach nothing.
+	boot="reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce net.ifnames=0"
+	if [[ $console == console ]]; then
+		boot+=" console=ttyS0"
+	else
+		boot+=" quiet 8250.nr_uarts=0"
+	fi
+	boot+=" ip=$GUEST_IP::$HOST_IP:255.255.255.252:sdbx:eth0:off:$HOST_IP"
+
+	jq -n \
+		--arg boot "$boot" --arg mac "$MAC" --arg tap "$TAP" \
+		--argjson vcpus "$VCPUS" --argjson mem "$MEM_MIB" \
+		--argjson net "$NET_BYTES_PER_SEC" --argjson disk "$DISK_BYTES_PER_SEC" '
+		{
+		  "boot-source": { kernel_image_path: "/vmlinux", boot_args: $boot },
+		  "drives": [ {
+		    drive_id: "rootfs", path_on_host: "/rootfs.ext4",
+		    is_root_device: true, is_read_only: false,
+		    cache_type: "Unsafe", io_engine: "Sync",
+		    rate_limiter: { bandwidth: { size: $disk, refill_time: 1000 } }
+		  } ],
+		  "machine-config": { vcpu_count: $vcpus, mem_size_mib: $mem, smt: false },
+		  "network-interfaces": [ {
+		    iface_id: "eth0", guest_mac: $mac, host_dev_name: $tap,
+		    rx_rate_limiter: { bandwidth: { size: $net, refill_time: 1000 } },
+		    tx_rate_limiter: { bandwidth: { size: $net, refill_time: 1000 } }
+		  } ],
+		  "entropy": {}
+		}' >"$ROOT/vm.json"
+	chmod 0444 "$ROOT/vm.json"
+}
+
+# Start the jailer. Paths after "--" are seen from inside the jail, whose root
+# is $ROOT.
+#   supervise  (systemd unit) start the VMM in its own PID namespace, then stay
+#              in the foreground until it exits.
+#   foreground (sdbx console) replace this process with the VMM.
+launch() {
+	need_root
+	slot_vars "${1:-}"
+	local mode=${2:-supervise} cg args vmm pid fsize
+	# No file written by the VMM may grow beyond the size of the guest disk.
+	# This bounds the VMM log, which a guest can make grow, to that size.
+	fsize=$(stat -c %s "$ROOT/rootfs.ext4")
+	args=(
+		--id "$ID"
+		--exec-file "$FIRECRACKER"
+		--uid "$(id -u "$SDBX_USER")" --gid "$(id -g "$SDBX_USER")"
+		--chroot-base-dir "$JAIL_BASE"
+		--cgroup-version 2
+		--resource-limit no-file=1024
+		--resource-limit "fsize=$fsize"
+	)
+	# Stay in the cgroup we were started in (the systemd unit's cgroup, where
+	# the limits are set) instead of the jailer's default "firecracker" one.
+	cg=$(sed -n 's|^0::/||p' /proc/self/cgroup)
+	if [[ -n $cg ]]; then args+=(--parent-cgroup "$cg"); fi
+	vmm=(--config-file /vm.json --no-api
+		--log-path /firecracker.log --level Warning --show-level)
+
+	if [[ $mode == foreground ]]; then
+		exec "$JAILER" "${args[@]}" -- "${vmm[@]}"
+	fi
+
+	# With --new-pid-ns the jailer forks the VMM, records its PID and exits.
+	"$JAILER" "${args[@]}" --new-pid-ns -- "${vmm[@]}" </dev/null ||
+		die "the jailer failed to start the VMM for $ID"
+	pid=$(vmm_pid) || die "the VMM for $ID exited at startup (its log follows)"
+	while [[ $(vmm_pid) == "$pid" ]]; do
+		# Fail closed: if the isolation rules disappear while the guest runs
+		# (for example "nft flush ruleset"), stop the sandbox. Exiting with
+		# an error makes systemd kill the VMM and run the cleanup.
+		rules_loaded || die "the nftables table 'inet sdbx' is gone: stopping $ID"
+		sleep 1
+	done
+	info "the VMM for $ID has exited"
+}
+
+cleanup() {
+	need_root
+	slot_vars "${1:-}"
+	local pid log=$ROOT/firecracker.log
+	# Nothing in the jail is read while a VMM could still be changing it.
+	if pid=$(vmm_pid); then
+		kill -KILL "$pid" 2>/dev/null || true
+		for _ in {1..50}; do [[ -d /proc/$pid ]] || break; sleep 0.1; done
+	fi
+	# Keep the VMM log of the last run of each slot: the jail is about to go.
+	# The jail was writable by the VMM, so the log is untrusted: it is read
+	# only if it is a regular file with a single link (never through a
+	# symlink that could point at a root-only file), capped in size, and
+	# stripped of control characters before it reaches the journal.
+	if [[ -f $log && ! -L $log && $(stat -c %h "$log") == 1 && -s $log ]]; then
+		install -d -m 0750 -o root -g adm /var/log/sdbx
+		head -c 1048576 "$log" | tr -cd '\11\12\40-\176' >"/var/log/sdbx/$ID.log.new"
+		chown root:adm "/var/log/sdbx/$ID.log.new"
+		chmod 0640 "/var/log/sdbx/$ID.log.new"
+		mv -f "/var/log/sdbx/$ID.log.new" "/var/log/sdbx/$ID.log"
+		echo "VMM log for $ID (kept in /var/log/sdbx/$ID.log):"
+		tail -n 40 "/var/log/sdbx/$ID.log"
+	fi
+	remove_instance
+	rm -f "$EGRESS_FLAG"
+}
+
+# --- allowlisted egress ------------------------------------------------------
+# Read /etc/sdbx/egress.allow and print one anchored regular expression per
+# entry, for the proxy's filter. Accepted entries:
+#   api.example.com      that host name only
+#   *.example.com        any name below example.com (not example.com itself)
+# Anything else is refused: no addresses, no ports, no paths, no patterns.
+allowlist_filter() {
+	local line name label='[a-z0-9]([a-z0-9-]*[a-z0-9])?' n=0
+	trusted_file "$ALLOWLIST"
+	while IFS= read -r line || [[ -n $line ]]; do
+		line=${line%%#*}
+		line=${line//[[:space:]]/}
+		[[ -n $line ]] || continue
+		line=${line,,}
+		name=${line#\*.}
+		[[ $name =~ ^($label\.)+[a-z]([a-z0-9-]*[a-z0-9])?$ ]] ||
+			die "$ALLOWLIST: '$line' is not a host name (use api.example.com or *.example.com)"
+		if [[ $line == \*.* ]]; then
+			printf '^[a-z0-9.-]*[a-z0-9]\\.%s$\n' "${name//./\\.}"
+		else
+			printf '^%s$\n' "${name//./\\.}"
+		fi
+		n=$((n + 1))
+	done <"$ALLOWLIST"
+	(( n > 0 )) || die "$ALLOWLIST lists no host: nothing to allow"
+}
+
+# Root part of sdbx-egress@<slot>.service: write the proxy configuration for
+# this slot, then open the slot's path to the proxy in the nftables set.
+egress_prepare() {
+	need_root
+	slot_vars "${1:-}"
+	[[ ${EGRESS_PROXY:-no} == yes ]] || die "egress is disabled: set EGRESS_PROXY=\"yes\" in $CONF and re-run sdbx-host-setup.sh"
+	[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
+	id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
+	rules_loaded || die "nftables table 'inet sdbx' is not loaded"
+	ip link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
+
+	install -d -m 0755 -o root -g root "$EGRESS_RUN"
+	allowlist_filter >"$EGRESS_RUN/slot-$SLOT.filter.new"
+	mv -f "$EGRESS_RUN/slot-$SLOT.filter.new" "$EGRESS_RUN/slot-$SLOT.filter"
+	printf '%s\n' \
+		"# Generated by sdbx for slot $SLOT. Do not edit: see $ALLOWLIST." \
+		"Port $EGRESS_PORT" \
+		"Listen $HOST_IP" \
+		"Allow $GUEST_IP" \
+		"ConnectPort 443" \
+		"Filter \"$EGRESS_RUN/slot-$SLOT.filter\"" \
+		"FilterDefaultDeny Yes" \
+		"MaxClients 64" \
+		"Timeout 600" \
+		"DisableViaHeader Yes" \
+		"LogLevel Connect" >"$EGRESS_RUN/slot-$SLOT.conf"
+	chmod 0644 "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
+	nft add element inet sdbx egress "{ \"$TAP\" . $HOST_IP }"
+}
+
+egress_cleanup() {
+	need_root
+	slot_vars "${1:-}"
+	egress_close
+}
+
+# Explain a failed start on the terminal instead of sending the operator away.
+start_failed() {
+	echo "sdbx: $1" >&2
+	echo "--- $UNIT: result=$(systemctl show -p Result --value "$UNIT"), last journal lines:" >&2
+	journalctl -u "$UNIT" -n 25 --no-pager -o cat >&2 || true
+	echo "--- to watch the guest boot on its serial console: sudo sdbx console $SLOT" >&2
+	exit 1
+}
+
+up() {
+	need_root
+	local a slot='' egress=no
+	for a in "$@"; do
+		case $a in
+		--egress) egress=yes ;;
+		-*) die "unknown option $a" ;;
+		*)
+			[[ -z $slot ]] || die "usage: sdbx up <slot> [--egress]"
+			slot=$a
+			;;
+		esac
+	done
+	slot_vars "$slot"
+	systemctl is-active -q "$UNIT" && die "slot $SLOT is already running"
+	systemctl reset-failed "$UNIT" "$EGRESS_UNIT" 2>/dev/null || true
+	install -d -m 0700 -o root -g root /run/sdbx
+	rm -f "$EGRESS_FLAG"
+	if [[ $egress == yes ]]; then
+		# Check everything that can be checked before a guest exists.
+		[[ ${EGRESS_PROXY:-no} == yes ]] || die "egress is disabled: set EGRESS_PROXY=\"yes\" in $CONF and re-run sdbx-host-setup.sh"
+		allowlist_filter >/dev/null
+		: >"$EGRESS_FLAG"
+	fi
+	systemctl start "$UNIT" || start_failed "slot $SLOT could not be started"
+	if [[ $egress == yes ]]; then
+		if ! systemctl start "$EGRESS_UNIT"; then
+			systemctl stop "$UNIT"
+			die "the egress proxy of slot $SLOT did not start (journalctl -u $EGRESS_UNIT); the slot was stopped"
+		fi
+	fi
+	for _ in {1..120}; do
+		if timeout 1 bash -c "exec 3<>/dev/tcp/$GUEST_IP/22" 2>/dev/null; then
+			info "slot $SLOT is up: guest $GUEST_IP, host side $HOST_IP on $TAP"
+			if [[ $egress == yes ]]; then
+				info "egress: HTTPS to the hosts in $ALLOWLIST, through $HOST_IP:$EGRESS_PORT"
+			else
+				info "egress: none"
+			fi
+			info "connect with: sdbx ssh $SLOT"
+			return 0
+		fi
+		systemctl is-active -q "$UNIT" || start_failed "the VM of slot $SLOT stopped while booting"
+		sleep 0.5
+	done
+	start_failed "the VM of slot $SLOT is running but SSH did not answer"
+}
+
+down() {
+	need_root
+	slot_vars "${1:-}"
+	systemctl stop "$UNIT"
+	info "slot $SLOT stopped; its disk and TAP were destroyed"
+}
+
+status() {
+	local n state egress
+	printf '%-5s %-10s %-16s %-11s %s\n' SLOT STATE GUEST TAP EGRESS
+	for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
+		slot_vars "$n"
+		state=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+		egress=none
+		if systemctl is-active -q "$EGRESS_UNIT" 2>/dev/null; then egress=allowlist; fi
+		printf '%-5s %-10s %-16s %-11s %s\n' "$n" "${state:-unknown}" "$GUEST_IP" "$TAP" "$egress"
+	done
+}
+
+guest_ssh() {
+	need_root
+	slot_vars "${1:-}"
+	shift
+	ssh_opts
+	exec ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
+}
+
+put() {
+	need_root
+	slot_vars "${1:-}"
+	shift
+	(( $# >= 1 )) || die "usage: sdbx put <slot> <file>..."
+	local f files=()
+	for f in "$@"; do
+		[[ -e $f ]] || die "$f does not exist"
+		# scp reads "name:with:colons" as a remote host. Make every source
+		# an explicit local path.
+		[[ $f == /* ]] || f="./$f"
+		files+=("$f")
+	done
+	ssh_opts
+	scp "${SSH_OPTS[@]}" -- "${files[@]}" "root@$GUEST_IP:/root/samples/"
+}
+
+get() {
+	need_root
+	slot_vars "${1:-}"
+	(( $# == 3 )) || die "usage: sdbx get <slot> <guest-path> <host-dir>"
+	[[ -d $3 && ! -L $3 ]] || die "$3 is not a directory"
+	local stage entry dest
+	ssh_opts
+	umask 077
+	# The guest decides the names, types and modes of what it sends. Receive
+	# into an empty staging directory, keep regular files and directories
+	# only, remove every execute, setuid and setgid bit, and never overwrite
+	# something that already exists on the host.
+	stage=$(mktemp -d "$3/.sdbx-get.XXXXXX")
+	if ! scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
+		rm -rf --one-file-system "$stage"
+		die "copy from slot $SLOT failed"
+	fi
+	find "$stage" -mindepth 1 ! -type f ! -type d -delete
+	find "$stage" -type d -exec chmod 0700 {} +
+	find "$stage" -type f -exec chmod 0600 {} +
+	while IFS= read -r -d '' entry; do
+		dest="$3/${entry##*/}"
+		[[ ! -e $dest && ! -L $dest ]] ||
+			die "$dest already exists; the copy was left in $stage"
+		mv -- "$entry" "$dest"
+	done < <(find "$stage" -mindepth 1 -maxdepth 1 -print0)
+	rmdir "$stage"
+	info "copied to $3 - treat it as hostile: do not open or run it on this host"
+}
+
+pcap() {
+	need_root
+	slot_vars "${1:-}"
+	(( $# == 2 )) || die "usage: sdbx pcap <slot> <file.pcap>"
+	ip link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
+	exec tcpdump -n -i "$TAP" -w "$2"
+}
+
+console() {
+	need_root
+	slot_vars "${1:-}"
+	systemctl is-active -q "$UNIT" && die "slot $SLOT is running; stop it first"
+	prepare "$SLOT" console
+	trap 'remove_instance' EXIT
+	info "booting $ID in the foreground; stop it from another terminal with:"
+	info "  sudo pkill -KILL -f -- '--id $ID '"
+	"$0" _launch "$SLOT" foreground || true
+}
+
+main() {
+	local cmd=${1:-}
+	shift || true
+	case $cmd in
+	-h | --help | help | "") usage; exit 0 ;;
+	version | --version) echo "sdbx $SDBX_VERSION"; exit 0 ;;
+	esac
+	load_conf
+	case $cmd in
+	up) up "$@" ;;
+	down) down "$@" ;;
+	status) status ;;
+	ssh) guest_ssh "$@" ;;
+	put) put "$@" ;;
+	get) get "$@" ;;
+	pcap) pcap "$@" ;;
+	console) console "$@" ;;
+	_prepare) prepare "$@" ;;
+	_launch) launch "$@" ;;
+	_cleanup) cleanup "$@" ;;
+	_egress_prepare) egress_prepare "$@" ;;
+	_egress_cleanup) egress_cleanup "$@" ;;
+	*) usage >&2; exit 2 ;;
+	esac
+}
+
+main "$@"

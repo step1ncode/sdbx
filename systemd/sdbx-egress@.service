@@ -1,0 +1,45 @@
+[Unit]
+Description=Allowlisted egress proxy for sdbx sandbox, slot %i
+Documentation=man:tinyproxy.conf(5)
+# Lives and dies with its sandbox: started by "sdbx up <slot> --egress" once
+# the TAP device exists, stopped as soon as sdbx@%i.service stops.
+BindsTo=sdbx@%i.service
+After=sdbx@%i.service
+
+[Service]
+Type=exec
+# As root ("+"): check /etc/sdbx/egress.allow, write this slot's proxy
+# configuration, then let this slot's TAP reach the proxy port.
+ExecStartPre=+/usr/local/sbin/sdbx _egress_prepare %i
+ExecStart=/usr/bin/tinyproxy -d -c /run/sdbx-egress/slot-%i.conf
+# Runs on stop and on failure: the slot is closed again every time.
+ExecStopPost=+/usr/local/sbin/sdbx _egress_cleanup %i
+Restart=no
+
+# The proxy is the one host process a guest may talk to. It runs as its own
+# account, which sdbx.nft limits to DNS and tcp/443 towards public addresses,
+# and it sees the host read-only.
+User=sdbx-egress
+Group=sdbx-egress
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=256M
+TasksMax=128

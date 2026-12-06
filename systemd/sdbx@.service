@@ -1,0 +1,38 @@
+[Unit]
+Description=Jailed Firecracker sandbox, slot %i
+Documentation=https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md
+# No sandbox without its firewall: stopping the rules stops the VMs first.
+BindsTo=sdbx-firewall.service
+After=sdbx-firewall.service
+
+[Service]
+# "sdbx _launch" starts the jailer, then stays in the foreground for as long
+# as the VMM lives. systemd therefore supervises a process it started itself.
+# Do not use Type=forking here: the jailer forks before it starts the VMM, and
+# systemd can then mistake a short-lived intermediate process for the service
+# and stop the sandbox while the guest is booting.
+Type=exec
+ExecStartPre=/usr/local/sbin/sdbx _prepare %i
+ExecStart=/usr/local/sbin/sdbx _launch %i
+# Runs on stop, on failure and when the guest powers itself off: the instance
+# is destroyed every time.
+ExecStopPost=/usr/local/sbin/sdbx _cleanup %i
+TimeoutStartSec=90
+TimeoutStopSec=15
+Restart=no
+
+# The VMM is PID 1 of its own PID namespace and ignores SIGTERM from outside.
+# The disk is disposable, so stop it the direct way.
+KillMode=control-group
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+
+# Resource ceilings. systemd owns the cgroup; the jailer is told to stay in it.
+# MemoryMax must exceed the guest RAM (MEM_MIB in sdbx.conf) plus VMM overhead,
+# otherwise the kernel OOM-kills the VMM as soon as the guest uses its memory.
+# "sdbx _prepare" refuses to start when this is not the case.
+MemoryMax=2560M
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=64
+OOMPolicy=kill

@@ -1,0 +1,105 @@
+#!/usr/sbin/nft -f
+# /etc/sdbx/sdbx.nft - host-side isolation for every sdbx TAP device.
+#
+# Policy
+#   host  -> guest   tcp/22 only.
+#   guest -> host    replies of that SSH session only. On slots started with
+#                    "sdbx up --egress", also tcp/3128 to the filtering proxy
+#                    on the host side of that slot's TAP.
+#   guest -> beyond  never routed.
+#   proxy -> world   tcp/443 to public IPv4 addresses, plus DNS. Nothing else.
+#
+# A drop verdict is final in netfilter, so these rules hold whatever ufw,
+# Docker or other tables decide, and whatever the value of net.ipv4.ip_forward.
+#
+# Packets from a guest are judged in prerouting, before any routing decision,
+# and again in input as defence in depth. Whatever is not explicitly valid is
+# counted, logged with a rate limit and dropped: for a detonation these lines
+# are evidence of what the sample tried to reach.
+
+table inet sdbx
+delete table inet sdbx
+
+table inet sdbx {
+	# Slots with allowlisted egress: TAP device and the host address its proxy
+	# listens on. Filled by "sdbx up --egress", emptied by "sdbx down" and by
+	# every reload of this file (which therefore closes egress: fail closed).
+	set egress {
+		type ifname . ipv4_addr
+	}
+
+	# Destinations the egress proxy must never reach, whatever a name in the
+	# allowlist resolves to: loopback, private, link-local (cloud metadata),
+	# carrier-grade NAT, benchmark, multicast and reserved ranges.
+	set not_public {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+			     169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24,
+			     192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+			     203.0.113.0/24, 224.0.0.0/3 }
+	}
+
+	chain guest_in {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "sdbx-tap*" jump from_guest
+	}
+
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname "sdbx-tap*" jump from_guest
+	}
+
+	chain from_guest {
+		# Anti-spoofing. A packet is considered only if it is IPv4, its source
+		# is routed back through the TAP it came from (the guest's own
+		# address) and its destination is the host address of that same TAP.
+		# Without this, a guest could forge packets that match a connection
+		# the host has with someone else (a DNS answer, a TCP reset) and have
+		# them accepted as "established".
+		meta nfproto ipv4 fib saddr . iif oif exists fib daddr . iif type local jump from_guest_valid
+		limit rate 20/second burst 40 packets log prefix "sdbx guest drop: "
+		counter drop
+	}
+
+	chain from_guest_valid {
+		# Replies of an SSH session opened by the host.
+		tcp sport 22 ct state established accept
+		# Egress slots only: the filtering proxy on this TAP's host address.
+		# New connections are rate-limited, so that a guest cannot fill the
+		# host's connection-tracking table; the excess is logged and dropped.
+		iifname . ip daddr @egress tcp dport 3128 ct state established accept
+		iifname . ip daddr @egress tcp dport 3128 ct state new limit rate 50/second burst 100 packets accept
+	}
+
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "sdbx-tap*" counter drop
+		oifname "sdbx-tap*" counter drop
+	}
+
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "sdbx-tap*" jump to_guest
+		meta skuid "sdbx-egress" jump proxy_out
+	}
+
+	chain to_guest {
+		tcp dport 22 accept
+		# Replies of the proxy to a connection accepted in from_guest_valid.
+		tcp sport 3128 ct state established accept
+		counter drop
+	}
+
+	# The egress proxy runs as the account sdbx-egress. Even if it is
+	# misconfigured or compromised, that account can only resolve names and
+	# open TLS connections to public addresses.
+	chain proxy_out {
+		meta l4proto { tcp, udp } th dport 53 accept
+		meta nfproto ipv6 counter reject
+		ip daddr @not_public limit rate 5/second burst 10 packets log prefix "sdbx egress reject: "
+		ip daddr @not_public counter reject
+		tcp dport 443 accept
+		counter reject
+	}
+}

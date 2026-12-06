@@ -1,0 +1,16 @@
+# /etc/sdbx/egress.allow - HTTPS hosts that slots started with
+# "sdbx up <slot> --egress" may reach, through the filtering proxy on the host.
+# Read at each "sdbx up --egress"; a running slot keeps the list it started with.
+#
+# One host name per line:
+#   api.example.com      that name only
+#   *.example.com        any name below example.com (not example.com itself)
+# Port 443 only. Addresses, ports, paths and other patterns are refused.
+#
+# Keep this list as short as the task allows. Every host listed here is a
+# channel through which the guest can send data out: the proxy sees the host
+# name of a connection, not its content.
+#
+# Example for an agent that only needs its model endpoint:
+#api.anthropic.com
+#api.deepseek.com
