@@ -423,6 +423,8 @@ up() {
 	if [[ $egress == yes ]]; then
 		# Check everything that can be checked before a guest exists.
 		[[ ${EGRESS_PROXY:-no} == yes ]] || die "egress is disabled: set EGRESS_PROXY=\"yes\" in $CONF and re-run sdbx-host-setup.sh"
+		[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
+		id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 		allowlist_filter >/dev/null
 		: >"$EGRESS_FLAG"
 	fi
