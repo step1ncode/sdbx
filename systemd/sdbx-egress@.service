@@ -46,7 +46,19 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# IPv4 sockets only. No Unix socket: a compromised proxy cannot reach D-Bus,
+# systemd, or any abstract Unix socket of the host's network namespace,
+# which nftables does not see. Host names are resolved over UDP through
+# 127.0.0.53 (the NSS modules that need a Unix socket fall back to it).
+RestrictAddressFamilies=AF_INET
+# An IP filter of the kernel, attached to this unit's cgroup and independent
+# of sdbx.nft: no private, loopback, link-local (cloud metadata), multicast
+# or reserved address, and no IPv6. On loopback only the relay (it connects
+# from 127.0.0.1, the filter judges the remote end) and the local resolver:
+# another slot's proxy (127.42.<other>.1) is out of reach. (systemd does not
+# expand %i here: these lines must stay free of specifiers.)
+IPAddressDeny=localhost link-local multicast ::/0 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 240.0.0.0/4
+IPAddressAllow=127.0.0.1 127.0.0.53
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

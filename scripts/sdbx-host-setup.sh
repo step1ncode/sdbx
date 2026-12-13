@@ -219,11 +219,26 @@ chmod 0640 /etc/sdbx/keys/ops_ed25519
 # Public keys of the analysts allowed into the guests, one per line.
 [[ -f /etc/sdbx/authorized_keys ]] || install -m 0644 -o root -g root /dev/null /etc/sdbx/authorized_keys
 
+# --- KSM off --------------------------------------------------------------------
+# Kernel same-page merging shares identical memory pages between processes;
+# the time a write takes then tells whether another process (a guest, or the
+# host) holds the same page. Firecracker's production host setup turns it
+# off. Off now, and at every boot (tmpfiles.d). Pages already merged are
+# split again ("2": unmerge, then stop).
+if [[ -w /sys/kernel/mm/ksm/run ]]; then
+	if [[ $(cat /sys/kernel/mm/ksm/run) != 0 ]]; then
+		echo 2 >/sys/kernel/mm/ksm/run
+		info "KSM turned off (memory pages are no longer shared between processes)"
+	fi
+	printf '%s\n' '# sdbx: kernel same-page merging off (see sdbx-host-setup.sh)' \
+		'w- /sys/kernel/mm/ksm/run - - - - 2' >/etc/tmpfiles.d/sdbx-ksm.conf
+fi
+
 # --- host posture report (read-only: nothing below changes the host) --------------
 info "host posture (see 'Host hardening' in the README)"
 echo "    kernel:   $(uname -r)  (Firecracker validates host kernels 5.10, 6.1 and 6.18)"
 echo "    SMT:      $(cat /sys/devices/system/cpu/smt/control 2>/dev/null || echo unknown)  (recommended: off / forceoff)"
-echo "    KSM:      $(cat /sys/kernel/mm/ksm/run 2>/dev/null || echo unknown)  (recommended: 0)"
+echo "    KSM:      $(cat /sys/kernel/mm/ksm/run 2>/dev/null || echo unknown)  (turned off above: 0, or 2 while pages are being split)"
 if grep -q '^/dev' /proc/swaps; then
 	echo "    swap:     enabled  (recommended: none, guest memory could reach disk)"
 else

@@ -7,7 +7,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
 
-SDBX_VERSION=0.6.0
+SDBX_VERSION=0.6.1
 CONF=/etc/sdbx/sdbx.conf
 KEYS=/etc/sdbx/keys
 ALLOWLIST=/etc/sdbx/egress.allow
@@ -24,6 +24,57 @@ JAILER=/usr/local/bin/jailer
 
 die()  { echo "sdbx: $*" >&2; exit 1; }
 info() { echo "sdbx: $*"; }
+
+# Commands to run when sdbx exits, most recent first.
+EXIT_CMDS=()
+run_exit_cmds() {
+	local c
+	for c in "${EXIT_CMDS[@]}"; do eval "$c" || true; done
+}
+on_exit() {
+	EXIT_CMDS=("$1" "${EXIT_CMDS[@]}")
+	trap run_exit_cmds EXIT
+}
+
+# Guest output on its way to the operator's terminal. A hostile guest can
+# print escape sequences that make a terminal emulator write the clipboard
+# (OSC 52: a command the operator later pastes into a host shell), set the
+# window title, show links that lie about their target, or reach a bug of the
+# emulator. The filter keeps printable ASCII, tab, newline, carriage return,
+# backspace and the CSI sequences a shell and an editor need: cursor movement,
+# erase, scroll region, colours, alternate screen, cursor visibility and
+# bracketed paste. Every other control byte and sequence (OSC, DCS, APC, PM,
+# SOS, C1 controls, queries, window operations) is dropped, and bytes outside
+# ASCII become "?". Unbuffered, so prompts appear as they arrive. Perl is in
+# perl-base, which every Ubuntu system has.
+# shellcheck disable=SC2016  # Perl, not shell
+SANITIZE='
+$| = 1;
+my $carry = "";
+while (sysread(STDIN, my $buf, 65536)) {
+	$_ = $carry . $buf;
+	$carry = s/(\e(?:\[\??[0-9;]{0,32})?)\z// ? $1 : "";
+	s{(\e\[[0-9;]{0,32}[@A-HJKLMPSTXdfmr]|\e\[\?(?:1|7|12|25|47|1047|1048|1049|2004)[hl]|[\t\n\r\x08\x20-\x7e]+)|([\x80-\xff])|.}
+	 {defined $1 ? $1 : defined $2 ? "?" : ""}gse;
+	print;
+}
+'
+sanitize() { perl -e "$SANITIZE"; }
+
+# Run a command whose output comes from the guest: what it writes to a
+# terminal goes through the filter above; what goes to a file or a pipe is
+# passed unchanged (the operator asked for the bytes).
+to_terminal() {
+	if [[ -t 1 && -t 2 ]]; then
+		"$@" 2>&1 | sanitize
+	elif [[ -t 1 ]]; then
+		"$@" | sanitize
+	elif [[ -t 2 ]]; then
+		{ "$@" 2>&1 1>&3 3>&- | sanitize >&2; } 3>&1
+	else
+		"$@"
+	fi
+}
 
 usage() {
 	cat <<'EOF'
@@ -74,7 +125,10 @@ load_conf() {
 	# valid account name of at most 32 characters.
 	[[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ && ${#SDBX_USER} -le 26 ]] ||
 		die "SDBX_USER is not a valid account name prefix (at most 26 characters)"
-	[[ $JAIL_BASE == /* && $SDBX_STATE == /* ]] || die "JAIL_BASE and SDBX_STATE must be absolute paths"
+	# Absolute, and free of spaces: they end up in systemd unit properties
+	# (BindPaths=), where a space separates two paths.
+	[[ $JAIL_BASE =~ ^/[A-Za-z0-9._/-]*$ && $SDBX_STATE =~ ^/[A-Za-z0-9._/-]*$ ]] ||
+		die "JAIL_BASE and SDBX_STATE must be absolute paths of letters, digits, '.', '_', '-' and '/'"
 	# Files on their way into or out of a guest, handled by $OPS_USER.
 	TRANSFER="$SDBX_STATE/transfer"
 }
@@ -192,14 +246,61 @@ slot_running() {
 	ip -n "$NETNS" link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
 }
 
-# Run a guest-facing client (ssh, scp) inside this slot's network namespace,
-# the only place from which the guest can be reached, as the unprivileged
-# account $OPS_USER, with no capability and no way to regain one. A client
-# exploited by the hostile server gets that account, not root.
-as_ops() {
+# Run a guest-facing client (ssh, scp): the server at the other end is
+# hostile, so the client is treated as the next thing to fall. It runs in a
+# transient systemd service of its own, as $OPS_USER, inside this slot's
+# network namespace (the only place the guest can be reached from), and sees
+# almost nothing of the host:
+#   - no capability and no way to regain one; a seccomp filter; IPv4 sockets
+#     only (no Unix socket: no D-Bus, no systemd, no abstract socket), and an
+#     IP filter that lets it talk to this guest's address and nothing else;
+#   - /home, /root, /run/user, /var, /mnt, /media, /srv, /opt and /boot are
+#     empty or absent; /etc/sdbx holds the operations key and the pinned host
+#     key only; the rest of the file system is read-only; /tmp is private;
+#   - it sees its own processes only, and every process it starts dies with
+#     the service: nothing it leaves behind outlives the transfer.
+#   $1  pty | pipe   a terminal (interactive ssh) or plain standard streams
+#   $2  ro | rw | -  the transfer directory $3 is bound read-only (put),
+#                    writable (get), or there is none (ssh; $3 is then "-")
+client() {
+	local io=$1 mode=$2 dir=$3 unit rc=0
+	shift 3
 	slot_running
-	ip netns exec "$NETNS" setpriv --reuid="$OPS_USER" --regid="$OPS_USER" --clear-groups \
-		--no-new-privs --inh-caps=-all --bounding-set=-all -- "$@"
+	unit="sdbx-client-$SLOT-$$.service"
+	local -a props=(
+		-p "User=$OPS_USER" -p "Group=$OPS_USER"
+		-p "NetworkNamespacePath=$NETNS_PATH"
+		-p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities=
+		-p PrivatePIDs=yes -p ProtectProc=invisible -p ProcSubset=pid -p PrivateIPC=yes
+		-p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes
+		-p "TemporaryFileSystem=/var:ro /etc/sdbx:ro"
+		-p "BindReadOnlyPaths=$KEYS/ops_ed25519 /etc/sdbx/known_hosts"
+		-p "InaccessiblePaths=-/mnt -/media -/srv -/opt -/boot"
+		-p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectKernelLogs=yes
+		-p ProtectControlGroups=yes -p ProtectClock=yes -p ProtectHostname=yes
+		-p RestrictAddressFamilies=AF_INET -p RestrictNamespaces=yes -p RestrictRealtime=yes
+		-p RestrictSUIDSGID=yes -p LockPersonality=yes -p MemoryDenyWriteExecute=yes
+		-p SystemCallArchitectures=native -p SystemCallFilter=@system-service
+		-p IPAddressDeny=any -p "IPAddressAllow=$GUEST_IP"
+		-p UMask=0077 -p MemoryMax=256M -p TasksMax=16 -p KillMode=control-group
+	)
+	case $mode in
+	ro) props+=(-p "BindReadOnlyPaths=$dir") ;;
+	rw) props+=(-p "BindPaths=$dir") ;;
+	esac
+	# Also stopped if sdbx itself is interrupted. Inside a pipeline (output
+	# filtered for a terminal) this runs in a subshell, whose trap is its own:
+	# it must not carry the caller's exit commands, such as removing $stage.
+	if (( BASH_SUBSHELL > 0 )); then
+		# shellcheck disable=SC2064  # expanded now, on purpose
+		trap "systemctl stop $(printf %q "$unit") 2>/dev/null || true" EXIT
+	else
+		on_exit "systemctl stop $(printf %q "$unit") 2>/dev/null"
+	fi
+	systemd-run --quiet --wait --collect --service-type=exec "--$io" \
+		--unit="$unit" "${props[@]}" -- "$@" || rc=$?
+	systemctl stop "$unit" 2>/dev/null || true
+	return "$rc"
 }
 
 # A directory root writes into on the operator's behalf. Nobody but root and
@@ -578,11 +679,12 @@ guest_ssh() {
 	need_root
 	slot_vars "${1:-}"
 	shift
+	local io=pipe
 	ssh_opts
 	slot_running
-	exec ip netns exec "$NETNS" setpriv --reuid="$OPS_USER" --regid="$OPS_USER" --clear-groups \
-		--no-new-privs --inh-caps=-all --bounding-set=-all -- \
-		ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
+	# An interactive shell gets a terminal; a command gets plain streams.
+	if (( $# == 0 )) && [[ -t 0 && -t 1 ]]; then io=pty; fi
+	to_terminal client "$io" - - ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
 }
 
 put() {
@@ -595,13 +697,11 @@ put() {
 	# The client runs as $OPS_USER, which cannot read the operator's files:
 	# root copies them (regular files only) into a transfer directory first.
 	stage=$(transfer_dir put)
-	# Expanded now: $stage is local and gone by the time the trap runs.
-	# shellcheck disable=SC2064
-	trap "rm -rf --one-file-system -- $(printf %q "$stage")" EXIT
+	on_exit "rm -rf --one-file-system -- $(printf %q "$stage")"
 	for f in "$@"; do
 		[[ -f $f ]] || die "$f is not a regular file"
 		name=${f##*/}
-		[[ ! -e $stage/$name ]] || die "two files are named $name"
+		[[ ! -e $stage/$name ]] || die "two files are named $(printf %q "$name")"
 		cp --no-preserve=all -- "$f" "$stage/$name"
 	done
 	chgrp -R "$OPS_USER" "$stage"
@@ -609,7 +709,7 @@ put() {
 	chmod 0640 "$stage"/*
 	ssh_opts
 	# scp reads "name:with:colons" as a remote host; these are absolute paths.
-	as_ops scp "${SSH_OPTS[@]}" -- "$stage"/* "root@$GUEST_IP:/root/samples/"
+	to_terminal client pipe ro "$stage" scp "${SSH_OPTS[@]}" -- "$stage"/* "root@$GUEST_IP:/root/samples/"
 }
 
 get() {
@@ -628,23 +728,25 @@ get() {
 	# directories only, removes every execute, setuid and setgid bit, and
 	# never overwrites something that already exists on the host.
 	stage=$(transfer_dir get)
-	# Expanded now: $stage is local and gone by the time the trap runs.
-	# shellcheck disable=SC2064
-	trap "rm -rf --one-file-system -- $(printf %q "$stage")" EXIT
+	on_exit "rm -rf --one-file-system -- $(printf %q "$stage")"
 	chown "$OPS_USER:$OPS_USER" "$stage"
-	if ! as_ops scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
+	if ! to_terminal client pipe rw "$stage" scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
 		die "copy from slot $SLOT failed"
 	fi
+	# The client's service is gone, and every process it started with it:
+	# nothing of $OPS_USER can still be at work in the tree. Root takes it
+	# over, closes it (0700) before looking at it, then cleans it.
 	chown -R -P root:root "$stage"
 	chmod 0700 "$stage"
+	find "$stage" -type d -exec chmod 0700 {} +
 	[[ -z $(find "$stage" ! -user root -print -quit) ]] ||
 		die "files in $stage changed owner while root was taking them over"
 	find "$stage" -mindepth 1 ! -type f ! -type d -delete
-	find "$stage" -type d -exec chmod 0700 {} +
 	find "$stage" -type f -exec chmod 0600 {} +
 	while IFS= read -r -d '' entry; do
 		dest="$3/${entry##*/}"
-		[[ ! -e $dest && ! -L $dest ]] || die "$dest already exists"
+		# The name comes from the guest: quoted, never printed raw.
+		[[ ! -e $dest && ! -L $dest ]] || die "$(printf %q "$dest") already exists"
 		mv -n -T -- "$entry" "$dest"
 	done < <(find "$stage" -mindepth 1 -maxdepth 1 -print0)
 	info "copied to $3 - treat it as hostile: do not open or run it on this host"
@@ -663,10 +765,11 @@ console() {
 	slot_vars "${1:-}"
 	systemctl is-active -q "$UNIT" && die "slot $SLOT is running; stop it first"
 	prepare "$SLOT" console
-	trap 'remove_instance' EXIT
+	on_exit remove_instance
 	info "booting $ID in the foreground; stop it from another terminal with:"
 	info "  sudo pkill -KILL -f -- '--id $ID '"
-	"$0" _launch "$SLOT" foreground || true
+	info "guest output is filtered: escape sequences other than cursor and colour are dropped"
+	"$0" _launch "$SLOT" foreground 2>&1 | sanitize || true
 }
 
 main() {
@@ -675,6 +778,7 @@ main() {
 	case $cmd in
 	-h | --help | help | "") usage; exit 0 ;;
 	version | --version) echo "sdbx $SDBX_VERSION"; exit 0 ;;
+	_sanitize) sanitize; exit ;;
 	esac
 	load_conf
 	case $cmd in
