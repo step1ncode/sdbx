@@ -138,6 +138,8 @@ check_not "no world-readable file under /home" c cat /home/alice/notes
 check_not "nor under /var (other transfers, jails, images)" c cat /var/lib/sdbx-test/world
 check_not "nor /root" c ls /root/samples
 check "the rest of the file system is read-only" bash -c '! sdbx _test_client 3 pipe - - touch /usr/x /etc/x 2>/dev/null'
+check_not "the host's /dev/shm cannot be written" sdbx _test_client 3 pipe - - touch /dev/shm/sdbx-test
+check "its /dev/shm is empty" bash -c '[[ -z $(sdbx _test_client 3 pipe - - ls -A /dev/shm) ]]'
 check_not "no Unix socket (D-Bus, systemd, abstract)" c python3 -c "import socket; socket.socket(socket.AF_UNIX)"
 check_not "no IPv6 socket" c python3 -c "import socket; socket.socket(socket.AF_INET6)"
 check "no capability" bash -c '[[ $(sdbx _test_client 3 pipe - - grep CapEff /proc/self/status) == *0000000000000000 ]]'

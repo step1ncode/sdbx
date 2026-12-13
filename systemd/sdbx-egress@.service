@@ -45,6 +45,9 @@ BindReadOnlyPaths=/etc/sdbx/egress-resolv.conf:/etc/resolv.conf
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# PrivateDevices= keeps the host's /dev/shm, which anyone may write to: an
+# empty read-only one instead, so nothing can be left behind on the host.
+TemporaryFileSystem=/dev/shm:ro
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

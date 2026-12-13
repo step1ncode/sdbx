@@ -42,11 +42,20 @@ fi
 # shadowing anything installed.
 units=$(mktemp -d); trap 'rm -rf "$units"' EXIT
 cp systemd/* "$units/"
-if out=$(SYSTEMD_UNIT_PATH="$units:" systemd-analyze verify --man=no \
+# verify also requires every ExecStart= binary to exist. On a machine where
+# sdbx is not installed, two may be missing, and only these two: the
+# installed copy of sdbx (sdbx-host-setup.sh) and tinyproxy (installed only
+# with EGRESS_PROXY="yes"). Any other message, a missing binary included,
+# still fails the check.
+installed_later='Command (/usr/local/sbin/sdbx|/usr/bin/tinyproxy) is not executable: No such file or directory$'
+rc=0
+out=$(SYSTEMD_UNIT_PATH="$units:" systemd-analyze verify --man=no \
 	sdbx@0.service sdbx-firewall.service sdbx-egress@0.service \
-	sdbx-egress-relay@0.socket sdbx-egress-relay@0.service 2>&1) &&
-	! grep -qiE 'unknown|invalid|failed|bad' <<<"$out"; then
-	ok "systemd-analyze verify"
+	sdbx-egress-relay@0.socket sdbx-egress-relay@0.service 2>&1) || rc=$?
+rest=$(grep -vE "$installed_later" <<<"$out" || true)
+missing=$(grep -oE '/usr/local/sbin/sdbx|/usr/bin/tinyproxy' <<<"$(grep -E "$installed_later" <<<"$out")" | sort -u | paste -sd ' ' || true)
+if [[ -z $rest ]] && { (( rc == 0 )) || [[ -n $missing ]]; }; then
+	ok "systemd-analyze verify${missing:+ (not installed here, not checked: $missing)}"
 else
 	bad "systemd-analyze verify"; echo "$out" | sed 's/^/      /'
 fi
