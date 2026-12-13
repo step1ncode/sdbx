@@ -94,26 +94,51 @@ fi
 [[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ && ${#SDBX_USER} -le 26 ]] ||
 	die "SDBX_USER is not a valid account name prefix (at most 26 characters)"
 [[ $MAX_SLOTS =~ ^[0-9]+$ ]] || die "MAX_SLOTS must be a number"
-for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
-	if ! id -u "$SDBX_USER-vm$n" >/dev/null 2>&1; then
+
+# Create a system account with its own group, or check that an existing one
+# is what sdbx expects: a system uid, no login shell, its own primary group
+# with no other member, and a uid and gid that no other sdbx account uses.
+# An account that is anything else would hand its rights to something else.
+declare -A seen_uid=() seen_gid=()
+sdbx_account() {
+	local name=$1 uid gid shell group members
+	if ! id -u "$name" >/dev/null 2>&1; then
 		adduser --quiet --system --group --no-create-home --home /nonexistent \
-			--shell /usr/sbin/nologin "$SDBX_USER-vm$n"
+			--shell /usr/sbin/nologin "$name"
 	fi
+	IFS=: read -r _ _ uid gid _ _ shell < <(getent passwd "$name")
+	IFS=: read -r group _ _ members < <(getent group "$gid")
+	(( uid > 0 && uid < 1000 )) || die "account $name has uid $uid: expected a system account"
+	[[ $shell == */nologin || $shell == /bin/false ]] || die "account $name has the login shell $shell"
+	[[ $group == "$name" && -z $members ]] ||
+		die "account $name must have its own primary group with no other member (has $group: $members)"
+	[[ -z ${seen_uid[$uid]:-} && -z ${seen_gid[$gid]:-} ]] ||
+		die "account $name shares its uid or gid with ${seen_uid[$uid]:-${seen_gid[$gid]}}"
+	seen_uid[$uid]=$name
+	seen_gid[$gid]=$name
+}
+
+for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
+	sdbx_account "$SDBX_USER-vm$n"
 done
 # Versions before 0.5.0 ran every VMM as the single account "$SDBX_USER".
 if id -u "$SDBX_USER" >/dev/null 2>&1; then
 	warn "account $SDBX_USER is no longer used; once no slot started by an older sdbx runs:"
 	warn "  sudo deluser --system $SDBX_USER"
 fi
-# Account of the egress proxy. It is created even when EGRESS_PROXY is "no":
-# the nftables rules name it, so that it can never send anything it should not.
-if ! id -u sdbx-egress >/dev/null 2>&1; then
-	adduser --system --group --no-create-home --home /nonexistent \
-		--shell /usr/sbin/nologin sdbx-egress
-fi
+# Account of the egress proxy and relay. It is created even when EGRESS_PROXY
+# is "no": the nftables rules name it, so that it can never send anything it
+# should not.
+sdbx_account sdbx-egress
+# Account of the guest-facing clients (ssh, scp): the server they talk to is
+# hostile, so they never run as root. It may read the operations key and use
+# the transfer directory, nothing else.
+sdbx_account sdbx-ops
 install -d -m 0755 -o root -g root "$SDBX_STATE" "$JAIL_BASE"
 # The golden image holds the guests' SSH host key: root only.
 install -d -m 0700 -o root -g root "$SDBX_STATE/images"
+# Files on their way into or out of a guest, handled by sdbx-ops.
+install -d -m 0750 -o root -g sdbx-ops "$SDBX_STATE/transfer"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -187,6 +212,10 @@ systemctl restart sdbx-firewall.service
 if [[ ! -f /etc/sdbx/keys/ops_ed25519 ]]; then
 	ssh-keygen -q -t ed25519 -N '' -C sdbx-ops -f /etc/sdbx/keys/ops_ed25519
 fi
+# The clients run as sdbx-ops: it reads the key, root alone changes it.
+chown root:sdbx-ops /etc/sdbx/keys /etc/sdbx/keys/ops_ed25519
+chmod 0750 /etc/sdbx/keys
+chmod 0640 /etc/sdbx/keys/ops_ed25519
 # Public keys of the analysts allowed into the guests, one per line.
 [[ -f /etc/sdbx/authorized_keys ]] || install -m 0644 -o root -g root /dev/null /etc/sdbx/authorized_keys
 
