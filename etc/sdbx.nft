@@ -1,38 +1,25 @@
 #!/usr/sbin/nft -f
-# /etc/sdbx/sdbx.nft - host-side isolation for every sdbx guest link.
+# /etc/sdbx/sdbx.nft - confinement of the optional egress proxy.
 #
-# Each VMM runs in its own network namespace with its TAP device. The guest's
-# frames reach the host through a veth pair; its host end, sdbx-veth<n>, is
-# the only place where a guest's packets meet the host's IP stack, and is the
-# interface these rules judge.
+# Guests are not filtered here: their packets never reach the host's network
+# namespace. Each guest link ends inside the slot's own namespace, which has
+# no other interface and no route, so a guest reaches nothing whatever this
+# table, ufw, Docker or net.ipv4.ip_forward say.
 #
-# Policy
-#   host  -> guest   tcp/22 only.
-#   guest -> host    replies of that SSH session only. On slots started with
-#                    "sdbx up --egress", also tcp/3128 to the filtering proxy
-#                    on the host side of that slot's link.
-#   guest -> beyond  never routed.
+# What remains on the host is the egress path of slots started with
+# "sdbx up --egress":
+#   guest -> relay   a socket held by systemd inside the slot's namespace
+#   relay -> proxy   127.42.<slot>.1:3128 on loopback, for sdbx-egress only
 #   proxy -> world   tcp/443 to public IPv4 addresses, plus DNS. Nothing else.
 #
-# A drop verdict is final in netfilter, so these rules hold whatever ufw,
-# Docker or other tables decide, and whatever the value of net.ipv4.ip_forward.
-#
-# Packets from a guest are judged in prerouting, before any routing decision,
-# and again in input as defence in depth. Whatever is not explicitly valid is
-# counted, logged with a rate limit and dropped: for a detonation these lines
-# are evidence of what the sample tried to reach.
+# A reject or drop verdict is final in netfilter, so these rules hold whatever
+# other tables decide. Without this table no egress slot starts, and a running
+# one is stopped within a second.
 
 table inet sdbx
 delete table inet sdbx
 
 table inet sdbx {
-	# Slots with allowlisted egress: host link and the host address its proxy
-	# listens on. Filled by "sdbx up --egress", emptied by "sdbx down" and by
-	# every reload of this file (which therefore closes egress: fail closed).
-	set egress {
-		type ifname . ipv4_addr
-	}
-
 	# Destinations the egress proxy must never reach, whatever a name in the
 	# allowlist resolves to: loopback, private, link-local (cloud metadata),
 	# carrier-grade NAT, benchmark, multicast and reserved ranges.
@@ -45,61 +32,21 @@ table inet sdbx {
 			     203.0.113.0/24, 224.0.0.0/3 }
 	}
 
-	chain guest_in {
-		type filter hook prerouting priority mangle; policy accept;
-		iifname "sdbx-veth*" jump from_guest
-	}
-
-	chain input {
-		type filter hook input priority filter - 10; policy accept;
-		iifname "sdbx-veth*" jump from_guest
-	}
-
-	chain from_guest {
-		# Anti-spoofing. A packet is considered only if it is IPv4, its source
-		# is routed back through the link it came from (the guest's own
-		# address) and its destination is the host address of that same link.
-		# Without this, a guest could forge packets that match a connection
-		# the host has with someone else (a DNS answer, a TCP reset) and have
-		# them accepted as "established".
-		meta nfproto ipv4 fib saddr . iif oif exists fib daddr . iif type local jump from_guest_valid
-		limit rate 20/second burst 40 packets log prefix "sdbx guest drop: "
-		counter drop
-	}
-
-	chain from_guest_valid {
-		# Replies of an SSH session opened by the host.
-		tcp sport 22 ct state established accept
-		# Egress slots only: the filtering proxy on this link's host address.
-		# New connections are rate-limited, so that a guest cannot fill the
-		# host's connection-tracking table; the excess is logged and dropped.
-		iifname . ip daddr @egress tcp dport 3128 ct state established accept
-		iifname . ip daddr @egress tcp dport 3128 ct state new limit rate 50/second burst 100 packets accept
-	}
-
-	chain forward {
-		type filter hook forward priority filter - 10; policy accept;
-		iifname "sdbx-veth*" counter drop
-		oifname "sdbx-veth*" counter drop
-	}
-
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
-		oifname "sdbx-veth*" jump to_guest
+		# The per-slot proxies listen on loopback. No host process may use
+		# them, root included: only the relay, which runs as sdbx-egress.
+		ip daddr 127.42.0.0/16 tcp dport 3128 meta skuid != "sdbx-egress" counter reject
 		meta skuid "sdbx-egress" jump proxy_out
 	}
 
-	chain to_guest {
-		tcp dport 22 accept
-		# Replies of the proxy to a connection accepted in from_guest_valid.
-		tcp sport 3128 ct state established accept
-		counter drop
-	}
-
-	# The egress proxy runs as the account sdbx-egress. Even if it is
-	# misconfigured or compromised, that account can only resolve names and
-	# open TLS connections to public addresses.
+	# The relay and the proxy run as the account sdbx-egress. Even if one of
+	# them is misconfigured or compromised, that account can only reach the
+	# proxies on loopback, resolve names and open TLS connections to public
+	# addresses.
 	chain proxy_out {
+		oifname "lo" ip daddr 127.42.0.0/16 tcp dport 3128 accept
+		oifname "lo" ip saddr 127.42.0.0/16 tcp sport 3128 accept
 		meta l4proto { tcp, udp } th dport 53 accept
 		meta nfproto ipv6 counter reject
 		ip daddr @not_public limit rate 5/second burst 10 packets log prefix "sdbx egress reject: "

@@ -50,11 +50,6 @@ apt-get update -q
 apt-get install -y --no-install-recommends \
 	ca-certificates curl jq nftables iproute2 procps e2fsprogs debootstrap openssh-client tcpdump
 
-# Each VMM runs in its own network namespace, wired to the host by a veth pair
-# and a tc redirect. Fail here rather than at the first "sdbx up".
-modprobe -a veth sch_ingress cls_matchall act_mirred ||
-	die "kernel modules veth, sch_ingress, cls_matchall and act_mirred are required"
-
 # Optional filtering proxy for "sdbx up --egress". The package starts its own
 # service with its own configuration: if this script is what installed it,
 # that service is stopped and disabled. sdbx runs one instance per slot.
@@ -66,6 +61,28 @@ if [[ $EGRESS_PROXY == yes ]]; then
 		apt-get install -y --no-install-recommends tinyproxy
 		systemctl disable --now tinyproxy.service 2>/dev/null || true
 	fi
+	# Ubuntu's apparmor package confines /usr/bin/tinyproxy to its default
+	# configuration paths, which would deny the per-slot configuration and
+	# filter that sdbx writes. Allow exactly those two files, through the
+	# profile's local include, and reload the profile.
+	if [[ -f /etc/apparmor.d/tinyproxy ]]; then
+		aa_local=/etc/apparmor.d/local/tinyproxy
+		if ! grep -qs '/run/sdbx-egress/' "$aa_local"; then
+			install -d -m 0755 -o root -g root /etc/apparmor.d/local
+			printf '%s\n' \
+				'# Added by sdbx-host-setup.sh: per-slot configuration and allowlist filter.' \
+				'/run/sdbx-egress/slot-*.conf r,' \
+				'/run/sdbx-egress/slot-*.filter r,' >>"$aa_local"
+			info "allowed tinyproxy to read /run/sdbx-egress/slot-* ($aa_local)"
+		fi
+		if [[ -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser >/dev/null; then
+			apparmor_parser -r /etc/apparmor.d/tinyproxy ||
+				die "could not reload the AppArmor profile of tinyproxy"
+		fi
+	fi
+	# The relay between a slot's namespace and its proxy ships with systemd.
+	[[ -x /usr/lib/systemd/systemd-socket-proxyd ]] ||
+		die "/usr/lib/systemd/systemd-socket-proxyd is missing (package systemd)"
 fi
 
 # --- unprivileged accounts for the VMMs ----------------------------------------
@@ -158,6 +175,8 @@ install -o root -g root -m 0644 "$REPO/etc/sdbx.nft" /etc/sdbx/sdbx.nft
 install -o root -g root -m 0644 "$REPO/systemd/sdbx-firewall.service" /etc/systemd/system/sdbx-firewall.service
 install -o root -g root -m 0644 "$REPO/systemd/sdbx@.service" "/etc/systemd/system/sdbx@.service"
 install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress@.service" "/etc/systemd/system/sdbx-egress@.service"
+install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress-relay@.socket" "/etc/systemd/system/sdbx-egress-relay@.socket"
+install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress-relay@.service" "/etc/systemd/system/sdbx-egress-relay@.service"
 # Hosts that guests started with --egress may reach. Empty until you fill it.
 [[ -f /etc/sdbx/egress.allow ]] || install -o root -g root -m 0644 "$REPO/etc/egress.allow" /etc/sdbx/egress.allow
 systemctl daemon-reload
@@ -181,7 +200,7 @@ if grep -q '^/dev' /proc/swaps; then
 else
 	echo "    swap:     none"
 fi
-echo "    forward:  net.ipv4.ip_forward=$(cat /proc/sys/net/ipv4/ip_forward)  (not needed by sdbx)"
+echo "    forward:  net.ipv4.ip_forward=$(cat /proc/sys/net/ipv4/ip_forward)  (not needed by sdbx; guests have no link to the host's network)"
 echo "    egress:   EGRESS_PROXY=$EGRESS_PROXY  (\"sdbx up <slot> --egress\" $([[ $EGRESS_PROXY == yes ]] && echo available || echo disabled))"
 
 info "done. Next: add analyst keys to /etc/sdbx/authorized_keys, then run scripts/sdbx-build-image.sh"

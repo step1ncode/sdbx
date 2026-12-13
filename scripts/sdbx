@@ -7,7 +7,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
 
-SDBX_VERSION=0.5.0
+SDBX_VERSION=0.6.0
 CONF=/etc/sdbx/sdbx.conf
 KEYS=/etc/sdbx/keys
 ALLOWLIST=/etc/sdbx/egress.allow
@@ -15,6 +15,7 @@ EGRESS_RUN=/run/sdbx-egress
 EGRESS_USER=sdbx-egress
 EGRESS_PORT=3128
 TINYPROXY=/usr/bin/tinyproxy
+RELAY=/usr/lib/systemd/systemd-socket-proxyd
 FIRECRACKER=/usr/local/bin/firecracker
 JAILER=/usr/local/bin/jailer
 
@@ -82,15 +83,14 @@ slot_vars() {
 	SLOT=$n
 	ID="sdbx-$n"
 	UNIT="sdbx@$n.service"
-	# Network: the VMM runs in the namespace $NETNS, which holds only its TAP
-	# device and one end of a veth pair, wired together at layer 2. The other
-	# end, $HOST_DEV, is the host side of the guest link: it carries $HOST_IP
-	# and is where sdbx.nft judges every packet.
+	# Network: the VMM and the whole guest link live in the namespace
+	# $NETNS, which holds the TAP device (carrying $HOST_IP) and nothing
+	# else. Nothing connects it to the host's network namespace: the guest's
+	# packets end there, and the host reaches the guest only by running a
+	# command inside it ("ip netns exec").
 	NETNS="sdbx-$n"
 	NETNS_PATH="/run/netns/$NETNS"
 	TAP="sdbx-tap$n"
-	PEER_DEV="sdbx-vpeer$n"
-	HOST_DEV="sdbx-veth$n"
 	# Each slot's VMM has its own account and group (created by
 	# sdbx-host-setup.sh): no two VMMs share a uid or a gid.
 	VMM_USER="$SDBX_USER-vm$n"
@@ -101,6 +101,11 @@ slot_vars() {
 	MNT="/run/sdbx/mnt-$n"
 	EGRESS_FLAG="/run/sdbx/slot-$n.egress"
 	EGRESS_UNIT="sdbx-egress@$n.service"
+	# Egress slots: the guest connects to $HOST_IP:$EGRESS_PORT, a socket that
+	# systemd holds inside $NETNS; a relay passes the byte stream to the
+	# slot's proxy, which listens on a loopback address of the host.
+	RELAY_SOCKET="sdbx-egress-relay@$n.socket"
+	EGRESS_LISTEN="127.42.$n.1"
 	# Locally administered MAC that encodes the guest IPv4 address.
 	local o1 o2 o3 o4
 	IFS=. read -r o1 o2 o3 o4 <<<"$GUEST_IP"
@@ -137,9 +142,9 @@ vmm_pid() {
 	echo "$pid"
 }
 
-# Close this slot's egress: its entry in the nftables set and its proxy files.
+# Close this slot's egress: its proxy files. The relay and the proxy are
+# stopped by systemd with the slot.
 egress_close() {
-	nft delete element inet sdbx egress "{ \"$HOST_DEV\" . $HOST_IP }" 2>/dev/null || true
 	rm -f "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
 }
 
@@ -153,16 +158,9 @@ remove_instance() {
 	egress_close
 	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT"; fi
 	rmdir "$MNT" 2>/dev/null || true
-	# Deleting the host end of the veth deletes its peer; deleting the
-	# namespace deletes the TAP device inside it.
-	ip link del "$HOST_DEV" 2>/dev/null || true
+	# Deleting the namespace deletes the TAP device inside it.
 	ip netns del "$NETNS" 2>/dev/null || true
 	if [[ -d $JAIL ]]; then rm -rf --one-file-system "$JAIL"; fi
-}
-
-host_dev_sysctl() {
-	echo "$2" >"/proc/sys/net/ipv4/conf/$HOST_DEV/$1" ||
-		die "could not set net.ipv4.conf.$HOST_DEV.$1=$2"
 }
 
 # Kernel settings inside the slot's network namespace.
@@ -171,9 +169,22 @@ ns_sysctl() {
 		die "could not set $* in network namespace $NETNS"
 }
 
-# The isolation rules are present: the table, and the chain that judges
-# everything a guest sends.
-rules_loaded() { nft list chain inet sdbx from_guest >/dev/null 2>&1; }
+# The egress rules are present: the table, and the chain that confines the
+# proxy account. Guests do not depend on them (their packets never reach the
+# host's network namespace); egress slots do.
+rules_loaded() { nft list chain inet sdbx proxy_out >/dev/null 2>&1; }
+
+# The slot's namespace and TAP device exist.
+slot_running() {
+	ip -n "$NETNS" link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
+}
+
+# Run a command inside this slot's network namespace: the only place from
+# which the guest can be reached.
+in_slot_netns() {
+	slot_running
+	ip netns exec "$NETNS" "$@"
+}
 
 # Build everything one instance needs: disk copy, keys, TAP, VM config.
 prepare() {
@@ -188,9 +199,10 @@ prepare() {
 	[[ -s $KEYS/ops_ed25519.pub ]] || die "no operations key; run sdbx-host-setup.sh"
 	vmm_uid=$(id -u "$VMM_USER" 2>/dev/null) ||
 		die "account $VMM_USER is missing; re-run sdbx-host-setup.sh (one VMM account per slot)"
-	# Fail closed: never start a guest without its isolation rules.
-	rules_loaded ||
+	# Fail closed: never open egress without the rules that confine the proxy.
+	if [[ $egress == yes ]] && ! rules_loaded; then
 		die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
+	fi
 
 	# Refuse a memory ceiling below guest RAM: the VMM would be OOM-killed.
 	if [[ -n ${INVOCATION_ID:-} ]]; then
@@ -228,51 +240,28 @@ prepare() {
 	rmdir "$MNT"
 	chown "$VMM_USER:$VMM_USER" "$ROOT/rootfs.ext4"
 
-	# The VMM's own network namespace. It holds the TAP device and one end of
-	# a veth pair, with no address, no route and loopback down: a compromised
-	# VMM sees no host interface, no host listening socket (loopback and
-	# abstract Unix sockets included) and has nothing to route through. Its
-	# settings are written before any interface exists, so that every
-	# interface created in it inherits them.
+	# The slot's network namespace. It holds the TAP device, usable only by
+	# this slot's VMM account, with the host address of the guest link, and
+	# nothing else: no other interface, no route beyond the guest's /30, no
+	# IPv6 and loopback down. There is no link to the host's network
+	# namespace, so a guest can reach nothing but this address, whatever the
+	# nftables rules, ufw, Docker or net.ipv4.ip_forward say. A compromised
+	# VMM is in the same position: it sees no host interface and no host
+	# listening socket, loopback and abstract Unix sockets included.
 	ip netns add "$NETNS"
 	if [[ -d /proc/sys/net/ipv6 ]]; then
 		ns_sysctl net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
 	fi
-	ns_sysctl net.ipv4.ip_forward=0
-	# TAP usable only by this slot's VMM account.
+	# Strict source validation: a packet whose source is not the guest's
+	# own address is dropped before it reaches a socket.
+	ns_sysctl net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1
 	ip -n "$NETNS" tuntap add dev "$TAP" mode tap user "$vmm_uid"
-	ip link add "$HOST_DEV" type veth peer name "$PEER_DEV" netns "$NETNS"
-	# Layer-2 pipe between the TAP and the veth peer: every frame arriving on
-	# one leaves through the other, before the namespace's IP stack sees it.
-	tc -n "$NETNS" qdisc add dev "$TAP" ingress
-	tc -n "$NETNS" filter add dev "$TAP" ingress matchall action mirred egress redirect dev "$PEER_DEV"
-	tc -n "$NETNS" qdisc add dev "$PEER_DEV" ingress
-	tc -n "$NETNS" filter add dev "$PEER_DEV" ingress matchall action mirred egress redirect dev "$TAP"
-	ip -n "$NETNS" link set dev "$PEER_DEV" up
+	ip -n "$NETNS" addr add "$HOST_IP/30" dev "$TAP"
 	ip -n "$NETNS" link set dev "$TAP" up
 
-	# Host end of the guest link, IPv4 only.
-	{ echo 1 >"/proc/sys/net/ipv6/conf/$HOST_DEV/disable_ipv6"; } 2>/dev/null || true
-	# Kernel-level limits on this link that do not depend on the nftables
-	# table being loaded: never forward what arrives here, answer ARP only
-	# for the address configured here (nftables "inet" tables do not see
-	# ARP, and by default Linux answers for every local address, which lets
-	# a guest enumerate them), and ignore redirects and source routing.
-	# Source-address validation is done in sdbx.nft: a per-device rp_filter
-	# cannot be stricter than net.ipv4.conf.all.rp_filter, which is 2
-	# (loose) on Ubuntu.
-	host_dev_sysctl forwarding 0
-	host_dev_sysctl arp_ignore 1
-	host_dev_sysctl accept_redirects 0
-	host_dev_sysctl send_redirects 0
-	host_dev_sysctl accept_source_route 0
-	host_dev_sysctl proxy_arp 0
-	ip addr add "$HOST_IP/30" dev "$HOST_DEV"
-	ip link set dev "$HOST_DEV" up
-
 	# The guest gets a default route and a resolver that both point at the
-	# host, where everything is captured and dropped: samples reveal what
-	# they try to reach, and reach nothing.
+	# host address in its namespace, where nothing answers: samples reveal
+	# what they try to reach (sdbx pcap), and reach nothing.
 	boot="reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce net.ifnames=0"
 	if [[ $console == console ]]; then
 		boot+=" console=ttyS0"
@@ -312,7 +301,8 @@ prepare() {
 launch() {
 	need_root
 	slot_vars "${1:-}"
-	local mode=${2:-supervise} cg args vmm pid fsize
+	local mode=${2:-supervise} cg args vmm pid fsize egress=no
+	if [[ -e $EGRESS_FLAG && $mode != foreground ]]; then egress=yes; fi
 	# No file written by the VMM may grow beyond the size of the guest disk.
 	# This bounds the VMM log, which a guest can make grow, to that size.
 	fsize=$(stat -c %s "$ROOT/rootfs.ext4")
@@ -342,10 +332,13 @@ launch() {
 		die "the jailer failed to start the VMM for $ID"
 	pid=$(vmm_pid) || die "the VMM for $ID exited at startup (its log follows)"
 	while [[ $(vmm_pid) == "$pid" ]]; do
-		# Fail closed: if the isolation rules disappear while the guest runs
-		# (for example "nft flush ruleset"), stop the sandbox. Exiting with
-		# an error makes systemd kill the VMM and run the cleanup.
-		rules_loaded || die "the nftables table 'inet sdbx' is gone: stopping $ID"
+		# Fail closed: if the rules that confine the egress proxy disappear
+		# while an egress guest runs (for example "nft flush ruleset"), stop
+		# the sandbox. Exiting with an error makes systemd kill the VMM and
+		# run the cleanup. Slots without egress do not depend on them.
+		if [[ $egress == yes ]] && ! rules_loaded; then
+			die "the nftables table 'inet sdbx' is gone: stopping $ID"
+		fi
 		sleep 1
 	done
 	info "the VMM for $ID has exited"
@@ -406,7 +399,9 @@ allowlist_filter() {
 }
 
 # Root part of sdbx-egress@<slot>.service: write the proxy configuration for
-# this slot, then open the slot's path to the proxy in the nftables set.
+# this slot. The proxy listens on a loopback address of the host that only
+# the relay can reach (sdbx.nft); the relay's socket is in the slot's
+# namespace, on the host address the guest knows.
 egress_prepare() {
 	need_root
 	slot_vars "${1:-}"
@@ -414,7 +409,7 @@ egress_prepare() {
 	[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
 	id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 	rules_loaded || die "nftables table 'inet sdbx' is not loaded"
-	ip link show "$HOST_DEV" >/dev/null 2>&1 || die "slot $SLOT is not running"
+	slot_running
 
 	install -d -m 0755 -o root -g root "$EGRESS_RUN"
 	allowlist_filter >"$EGRESS_RUN/slot-$SLOT.filter.new"
@@ -422,8 +417,8 @@ egress_prepare() {
 	printf '%s\n' \
 		"# Generated by sdbx for slot $SLOT. Do not edit: see $ALLOWLIST." \
 		"Port $EGRESS_PORT" \
-		"Listen $HOST_IP" \
-		"Allow $GUEST_IP" \
+		"Listen $EGRESS_LISTEN" \
+		"Allow 127.0.0.1" \
 		"ConnectPort 443" \
 		"Filter \"$EGRESS_RUN/slot-$SLOT.filter\"" \
 		"FilterDefaultDeny Yes" \
@@ -432,7 +427,6 @@ egress_prepare() {
 		"DisableViaHeader Yes" \
 		"LogLevel Connect" >"$EGRESS_RUN/slot-$SLOT.conf"
 	chmod 0644 "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
-	nft add element inet sdbx egress "{ \"$HOST_DEV\" . $HOST_IP }"
 }
 
 egress_cleanup() {
@@ -465,27 +459,29 @@ up() {
 	done
 	slot_vars "$slot"
 	systemctl is-active -q "$UNIT" && die "slot $SLOT is already running"
-	systemctl reset-failed "$UNIT" "$EGRESS_UNIT" 2>/dev/null || true
+	systemctl reset-failed "$UNIT" "$EGRESS_UNIT" "$RELAY_SOCKET" 2>/dev/null || true
 	install -d -m 0700 -o root -g root /run/sdbx
 	rm -f "$EGRESS_FLAG"
 	if [[ $egress == yes ]]; then
 		# Check everything that can be checked before a guest exists.
 		[[ ${EGRESS_PROXY:-no} == yes ]] || die "egress is disabled: set EGRESS_PROXY=\"yes\" in $CONF and re-run sdbx-host-setup.sh"
 		[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
+		[[ -x $RELAY ]] || die "$RELAY is missing (package systemd)"
 		id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
+		rules_loaded || die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
 		allowlist_filter >/dev/null
 		: >"$EGRESS_FLAG"
 	fi
 	systemctl start "$UNIT" || start_failed "slot $SLOT could not be started"
 	if [[ $egress == yes ]]; then
-		if ! systemctl start "$EGRESS_UNIT"; then
+		if ! systemctl start "$EGRESS_UNIT" "$RELAY_SOCKET"; then
 			systemctl stop "$UNIT"
 			die "the egress proxy of slot $SLOT did not start (journalctl -u $EGRESS_UNIT); the slot was stopped"
 		fi
 	fi
 	for _ in {1..120}; do
-		if timeout 1 bash -c "exec 3<>/dev/tcp/$GUEST_IP/22" 2>/dev/null; then
-			info "slot $SLOT is up: guest $GUEST_IP, host side $HOST_IP on $HOST_DEV"
+		if ip netns exec "$NETNS" timeout 1 bash -c "exec 3<>/dev/tcp/$GUEST_IP/22" 2>/dev/null; then
+			info "slot $SLOT is up: guest $GUEST_IP in network namespace $NETNS"
 			if [[ $egress == yes ]]; then
 				info "egress: HTTPS to the hosts in $ALLOWLIST, through $HOST_IP:$EGRESS_PORT"
 			else
@@ -509,13 +505,13 @@ down() {
 
 status() {
 	local n state egress
-	printf '%-5s %-10s %-16s %-11s %s\n' SLOT STATE GUEST LINK EGRESS
+	printf '%-5s %-10s %-16s %-11s %s\n' SLOT STATE GUEST NETNS EGRESS
 	for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
 		slot_vars "$n"
 		state=$(systemctl is-active "$UNIT" 2>/dev/null || true)
 		egress=none
 		if systemctl is-active -q "$EGRESS_UNIT" 2>/dev/null; then egress=allowlist; fi
-		printf '%-5s %-10s %-16s %-11s %s\n' "$n" "${state:-unknown}" "$GUEST_IP" "$HOST_DEV" "$egress"
+		printf '%-5s %-10s %-16s %-11s %s\n' "$n" "${state:-unknown}" "$GUEST_IP" "$NETNS" "$egress"
 	done
 }
 
@@ -524,7 +520,8 @@ guest_ssh() {
 	slot_vars "${1:-}"
 	shift
 	ssh_opts
-	exec ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
+	slot_running
+	exec ip netns exec "$NETNS" ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
 }
 
 put() {
@@ -541,7 +538,7 @@ put() {
 		files+=("$f")
 	done
 	ssh_opts
-	scp "${SSH_OPTS[@]}" -- "${files[@]}" "root@$GUEST_IP:/root/samples/"
+	in_slot_netns scp "${SSH_OPTS[@]}" -- "${files[@]}" "root@$GUEST_IP:/root/samples/"
 }
 
 get() {
@@ -550,6 +547,7 @@ get() {
 	(( $# == 3 )) || die "usage: sdbx get <slot> <guest-path> <host-dir>"
 	[[ -d $3 && ! -L $3 ]] || die "$3 is not a directory"
 	local stage entry dest
+	slot_running
 	ssh_opts
 	umask 077
 	# The guest decides the names, types and modes of what it sends. Receive
@@ -557,7 +555,7 @@ get() {
 	# only, remove every execute, setuid and setgid bit, and never overwrite
 	# something that already exists on the host.
 	stage=$(mktemp -d "$3/.sdbx-get.XXXXXX")
-	if ! scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
+	if ! in_slot_netns scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
 		rm -rf --one-file-system "$stage"
 		die "copy from slot $SLOT failed"
 	fi
@@ -578,8 +576,8 @@ pcap() {
 	need_root
 	slot_vars "${1:-}"
 	(( $# == 2 )) || die "usage: sdbx pcap <slot> <file.pcap>"
-	ip link show "$HOST_DEV" >/dev/null 2>&1 || die "slot $SLOT is not running"
-	exec tcpdump -n -i "$HOST_DEV" -w "$2"
+	slot_running
+	exec ip netns exec "$NETNS" tcpdump -n -i "$TAP" -w "$2"
 }
 
 console() {

@@ -1,0 +1,14 @@
+[Unit]
+Description=Egress proxy port inside the network namespace of sdbx slot %i
+Documentation=man:systemd-socket-proxyd(8)
+# Started by "sdbx up <slot> --egress" with the proxy, stopped with it.
+BindsTo=sdbx-egress@%i.service
+After=sdbx-egress@%i.service
+
+[Socket]
+# Bound inside the slot's network namespace, where the guest finds it on the
+# host address of its link. Nothing of the host's network is reachable from
+# there: this socket is the guest's only way to the proxy.
+NetworkNamespacePath=/run/netns/sdbx-%i
+ListenStream=0.0.0.0:3128
+NoDelay=yes
