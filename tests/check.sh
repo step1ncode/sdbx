@@ -122,7 +122,41 @@ if [[ -n $mem ]] && (( mem >= mib + 256 )); then ok "MemoryMax ${mem}M >= MEM_MI
 
 # Version stated in the README matches the script.
 v=$(sed -n 's/^SDBX_VERSION=//p' scripts/sdbx)
-if grep -q "this guide describes $v;" README.md; then ok "README describes $v"; else bad "README does not describe version $v"; fi
+if grep -qi "this guide describes $v;" README.md; then ok "README describes $v"; else bad "README does not describe version $v"; fi
+
+# Links between the documents: every relative link names an existing file,
+# and every #anchor a heading of that file (GitHub's slugs).
+if out=$(python3 - README.md docs/*.md <<'PY'
+import os, re, sys
+def slugs(path):
+    text = re.sub(r"```.*?```", "", open(path).read(), flags=re.S)
+    return {re.sub(r"[^\w\- ]", "", h.strip().lower()).replace(" ", "-")
+            for h in re.findall(r"^#+ (.*)$", text, flags=re.M)}
+bad = []
+for doc in sys.argv[1:]:
+    for target in re.findall(r"\]\(([^)\s]+)\)", open(doc).read()):
+        if re.match(r"[a-z]+:", target):
+            continue
+        path, _, anchor = target.partition("#")
+        dest = os.path.normpath(os.path.join(os.path.dirname(doc), path)) if path else doc
+        if not os.path.exists(dest):
+            bad.append(f"{doc}: {target} (no such file)")
+        elif anchor and dest.endswith(".md") and anchor not in slugs(dest):
+            bad.append(f"{doc}: {target} (no such heading)")
+print("\n".join(bad)); sys.exit(1 if bad else 0)
+PY
+); then
+	ok "links between the documents resolve"
+else
+	bad "broken links:"; echo "$out" | sed 's/^/      /'
+fi
+# Unquoted, the right side of == or != in [[ ]] is a pattern: namespace links
+# such as "net:[4026531840]" then never compare equal.
+if grep -nE '(==|!=) \\?\$\(' tests/*.sh scripts/* | grep -v '"\\?\$(' | grep -q .; then
+	bad "a [[ ]] comparison has an unquoted \$(...) on its right side (a pattern, not a string)"
+else
+	ok "[[ ]] comparisons quote command substitutions"
+fi
 
 # Repository policy.
 if ls CHANGELOG* >/dev/null 2>&1; then bad "a CHANGELOG file is in the tree (it belongs in the PR/release notes)"; else ok "no CHANGELOG in the tree"; fi

@@ -244,7 +244,8 @@ check "sdbx-egress-relay@3.socket starts in the namespace" systemctl start sdbx-
 systemctl --no-pager status sdbx-egress@3.service 2>&1 | tail -3
 tp=$(systemctl show -p MainPID --value sdbx-egress@3.service)
 check "the proxy runs as sdbx-egress" bash -c "[[ \$(ps -o user= -p $tp) == sdbx-egress ]]"
-check "in a PID namespace of its own" bash -c "[[ \$(readlink /proc/$tp/ns/pid) != \$(readlink /proc/1/ns/pid) ]]"
+check "control: namespace links compare equal for the same process" bash -c "[[ \"\$(readlink /proc/$tp/ns/net)\" == \"\$(readlink /proc/1/ns/net)\" ]]"
+check "in a PID namespace of its own" bash -c "[[ \"\$(readlink /proc/$tp/ns/pid)\" != \"\$(readlink /proc/1/ns/pid)\" ]]"
 check "with IPv4 sockets only" bash -c '[[ $(systemctl show -p RestrictAddressFamilies --value sdbx-egress@3.service) == AF_INET ]]'
 check "the relay too" bash -c '[[ $(systemctl show -p RestrictAddressFamilies --value sdbx-egress-relay@3.service) == AF_INET ]]'
 sleep 2
