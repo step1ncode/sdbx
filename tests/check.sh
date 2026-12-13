@@ -4,7 +4,10 @@
 #
 #   tests/check.sh            static checks, no root needed (seconds)
 #   tests/check.sh --kernel   also the network-namespace test, in a disposable
-#                             privileged container (needs Docker; about a minute)
+#                             privileged container running systemd (needs
+#                             Docker; about a minute and a half)
+#   sudo tests/host-test.sh   on an installed host: boots a real guest
+#                             (see that script; not run from here)
 #
 # Static: bash syntax, shellcheck, systemd unit syntax, nftables syntax (in a
 # container when not root), AppArmor rule compilation, the sdbx.conf shipped in
@@ -23,7 +26,7 @@ bad()  { echo "FAIL  $*"; fail=1; }
 skip() { echo "skip  $*"; }
 
 scripts=(scripts/sdbx scripts/sdbx-host-setup.sh scripts/sdbx-build-image.sh
-	guest/sdbx-shell.sh guest/sdbx-tools tests/check.sh tests/netns-test.sh)
+	guest/sdbx-shell.sh guest/sdbx-tools tests/check.sh tests/netns-test.sh tests/container-init.sh tests/host-test.sh)
 
 for f in "${scripts[@]}"; do
 	if bash -n "$f"; then ok "bash -n $f"; else bad "bash -n $f"; fi
@@ -54,6 +57,21 @@ if grep -qE '^(PrivateTmp|PrivateDevices|PrivateMounts|ProtectSystem|ProtectHome
 	bad "sdbx@.service sets an option that gives it its own mount namespace"
 else
 	ok "sdbx@.service shares the host's mount namespace"
+fi
+
+# A socket-activated service must not get a PID namespace of its own: it
+# would be PID 1 there, not the LISTEN_PID systemd passes, and would ignore
+# its socket (the relay did, in 0.6.0).
+if grep -q '^PrivatePIDs=' systemd/sdbx-egress-relay@.service; then
+	bad "sdbx-egress-relay@.service sets PrivatePIDs= (breaks socket activation)"
+else
+	ok "the socket-activated relay has no PID namespace of its own"
+fi
+# systemd does not expand specifiers in IP address lists and drops the line.
+if grep -qE '^IPAddress(Allow|Deny)=.*%' systemd/*; then
+	bad "an IPAddressAllow=/IPAddressDeny= line uses a %-specifier (systemd ignores it)"
+else
+	ok "IP address filters use no specifier"
 fi
 
 # nftables needs CAP_NET_ADMIN even for -c: as root here, else in a container.
@@ -92,7 +110,7 @@ if out=$(env -i PATH="$PATH" bash -c '. etc/sdbx.conf
 	[[ $NET_PREFIX =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] &&
 	[[ $MAX_SLOTS =~ ^[0-9]+$ && $MAX_SLOTS -le 64 && $VCPUS =~ ^[0-9]+$ && $MEM_MIB =~ ^[0-9]+$ ]] &&
 	[[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ && ${#SDBX_USER} -le 26 ]] &&
-	[[ $JAIL_BASE == /* && $SDBX_STATE == /* ]] &&
+	[[ $JAIL_BASE =~ ^/[A-Za-z0-9._/-]*$ && $SDBX_STATE =~ ^/[A-Za-z0-9._/-]*$ ]] &&
 	[[ $EGRESS_PROXY == yes || $EGRESS_PROXY == no ]]' 2>&1); then
 	ok "etc/sdbx.conf passes sdbx's validation"
 else
@@ -120,8 +138,21 @@ if [[ ${1:-} == --kernel ]]; then
 	if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
 		echo "--- network-namespace test in a disposable privileged container ($IMAGE)"
 		log=$(mktemp)
-		docker run --rm --privileged -v "$REPO:/repo:ro" "$IMAGE" bash /repo/tests/netns-test.sh >"$log" 2>&1
-		rc=$?
+		# systemd as PID 1 (container-init.sh), the test then run inside it.
+		cid=$(docker run -d --rm --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock \
+			-v "$REPO:/repo:ro" "$IMAGE" bash /repo/tests/container-init.sh)
+		rc=2
+		for _ in {1..300}; do
+			if docker exec "$cid" test -d /run/systemd/system 2>/dev/null; then
+				docker exec "$cid" systemctl is-system-running --wait >/dev/null 2>&1
+				docker exec "$cid" bash /repo/tests/netns-test.sh >"$log" 2>&1
+				rc=$?
+				break
+			fi
+			docker inspect "$cid" >/dev/null 2>&1 || break
+			sleep 1
+		done
+		docker rm -f "$cid" >/dev/null 2>&1
 		grep -E '^(PASS|FAIL|RESULT)' "$log" | sed 's/^/      /'
 		if (( rc == 0 )); then ok "network-namespace test"; else bad "network-namespace test (full log: $log)"; fi
 	else

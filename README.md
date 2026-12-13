@@ -38,7 +38,7 @@ Every control that matters is therefore outside the guest.
 | VMM to host | Jailer: chroot and `pivot_root`, PID namespace, a network namespace of its own (`--netns`), a distinct unprivileged uid and gid per slot, seccomp filters, no API socket (`--no-api`) | A VMM escape acting as root, seeing the host filesystem or the host's network stack, or reaching another slot's VMM |
 | Resources | systemd cgroup v2 limits (`MemoryMax`, `CPUQuota`, `TasksMax`), virtio rate limiters | A sample starving the host of memory, CPU, disk or network |
 | Network | The guest link ends inside the slot's own network namespace, which has no other interface and no route: the host's network namespace has no interface towards any guest | Any connection from a guest to the host, through it, or to another slot, whatever the host firewall, ufw, Docker or `net.ipv4.ip_forward` say |
-| Host clients | `ssh`, `scp` run inside the slot's namespace as the account `sdbx-ops`, without capabilities; root only stages and checks files | A hostile SSH server exploiting a client bug to act as root on the host |
+| Host clients | `ssh`, `scp` run in a transient systemd service of their own, inside the slot's namespace, as the account `sdbx-ops`: no capability, IPv4 towards the guest only, no Unix socket, an empty `/home`, `/root` and `/var`, everything they start dies with them; root only stages and checks files. Guest output shown on a terminal is filtered | A hostile SSH server exploiting a client bug to act as root, to read host files or to stay behind; a guest writing to the operator's terminal (clipboard, title, links) |
 | Persistence | Read-only golden image, throwaway copy per start | Anything surviving from one analysis to the next |
 
 Three consequences of that model are worth stating plainly:
@@ -90,7 +90,7 @@ Settings live in `/etc/sdbx/sdbx.conf`: Firecracker version and checksum, guest
 suite and package list, vCPU and memory per instance, address range, number of
 slots, and whether allowlisted egress is available. The file is executed by
 root: the scripts refuse it unless it is owned by root and writable by nobody
-else. `sdbx version` prints the installed version (this guide describes 0.6.0;
+else. `sdbx version` prints the installed version (this guide describes 0.6.1;
 see the [releases](https://github.com/step1ncode/sdbx/releases)). Step 1 prints the SHA-256 of the guest kernel it downloaded; paste it
 into `KERNEL_SHA256` so that later runs refuse a different kernel.
 
@@ -121,6 +121,12 @@ namespace, so `ProxyJump` access to guest addresses is gone (see
 script installs. `ssh`, `scp` now run as the new account `sdbx-ops`, which the
 setup script creates and allows to read the operations key. The egress proxy
 moved to port 842 on loopback and resolves names through systemd-resolved only.
+
+From 0.6.0 to 0.6.1: re-run the setup script, which also turns KSM off (see
+[Host hardening](#host-hardening)). The egress relay of 0.6.0 did not start:
+its unit gave it a PID namespace of its own, in which it ignored the socket
+systemd passed it. `ssh` and `scp` now run through `systemd-run`, in a
+transient service per transfer (`sdbx-client-<slot>-<pid>.service`).
 
 ## Daily use
 
@@ -293,6 +299,8 @@ the host's network at all.
   demonstration; see [Limits and options](#limits-and-options).
 - Installs `/etc/sdbx/sdbx.nft`, which confines the egress proxy, and enables
   `sdbx-firewall.service`.
+- Turns KSM (kernel same-page merging) off, now and at every boot
+  (`/etc/tmpfiles.d/sdbx-ksm.conf`).
 - Ends with a read-only report of host posture (SMT, KSM, swap).
 
 ### Golden image (`scripts/sdbx-build-image.sh`)
@@ -490,6 +498,16 @@ rules hold whatever ufw or Docker add. If you manage the host firewall with a
 file that flushes the ruleset, include `/etc/sdbx/sdbx.nft` from it:
 otherwise egress slots stop, while other slots are not affected.
 
+The units add limits of their own, which hold without the table. The proxy
+(`sdbx-egress@.service`) may create IPv4 sockets only: no Unix socket, so a
+compromised proxy reaches neither D-Bus nor systemd nor any abstract Unix
+socket of the host, which nftables cannot see. A kernel IP filter on its
+cgroup (`IPAddressDeny=`) refuses private, loopback, link-local (cloud
+metadata), multicast and reserved addresses and all of IPv6, except the relay
+(`127.0.0.1`) and the resolver (`127.0.0.53`): another slot's proxy is out of
+reach. Each proxy has a PID namespace of its own. The relay may connect to
+the proxies' loopback range only, with IPv4 sockets only.
+
 ## Validation before a commit
 
 `tests/check.sh` runs in seconds without root: bash syntax and shellcheck on
@@ -501,18 +519,29 @@ guide, and repository policy (no changelog file in the tree, no AI
 `Co-Authored-By` trailer).
 
 `tests/check.sh --kernel` adds `tests/netns-test.sh`, run in a disposable
-privileged Docker container against the host kernel. It drives the real
-`sdbx _prepare`, `_cleanup`, `_egress_prepare`, `ssh`, `put`, `get` and
-`pcap`, the real `sdbx.nft`, tinyproxy and `systemd-socket-proxyd`, with a
-real `sshd` behind a TAP forwarder that stands in for Firecracker. It checks
-that a guest reaches nothing but its namespace, with or without the
-nftables table, that clients run as `sdbx-ops`, that egress lets through
-listed names only, and that cleanup finds the VMM by its account. It does not
-boot Firecracker: the acceptance tests below remain the last word.
+privileged Docker container that runs systemd, against the host kernel. It
+drives the real `sdbx _prepare`, `_cleanup`, `_egress_prepare`, `ssh`, `put`,
+`get` and `pcap`, the real `sdbx.nft`, the real egress units (tinyproxy, the
+socket in the namespace and the relay) and the real `systemd-run` clients,
+with a real `sshd` behind a TAP forwarder that stands in for Firecracker. It
+checks that a guest reaches nothing but its namespace, with or without the
+nftables table; that a client sees no host file it should not, has no Unix
+socket and leaves no process behind; that guest escape sequences do not
+reach a terminal; that egress lets through listed names only and that the
+units' IP filter holds without the table; and that cleanup finds the VMM by
+its account. It does not boot Firecracker, and it cannot load the AppArmor
+rule (that would change the host's policy).
+
+`sudo tests/host-test.sh [slot]` covers that on an installed host: it boots a
+real guest with `--egress` in a free slot (the last one by default), checks
+the VMM's account, jail and namespace, egress through the real proxy under
+AppArmor, what the guest can reach of the host, a `put` and `get` round trip,
+and that nothing is left after `sdbx down`.
 
 ```
 tests/check.sh             # before every commit
 tests/check.sh --kernel    # before every push, and after kernel or network changes
+sudo tests/host-test.sh    # on the host, after installing or upgrading
 ```
 
 ## Acceptance tests
@@ -573,12 +602,13 @@ sudo sdbx down 1; sudo sdbx down 2
 
 The points below come from Firecracker's
 [production host setup guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md).
-The setup script reports them and changes none of them.
+The setup script reports them; it changes only KSM.
 
 - **Disable SMT** (`nosmt` on the kernel command line) and keep microcode
   current. Samples execute arbitrary code next to your host kernel.
-- **Disable KSM** (`echo 0 > /sys/kernel/mm/ksm/run`) and **swap**, so guest
-  memory is neither deduplicated across VMs nor written to disk.
+- **KSM is turned off** by the setup script, so guest memory is never shared
+  with another VM or the host. **Disable swap** too (the units already keep
+  guest memory out of it with `MemorySwapMax=0`; `sdbx console` does not).
 - Keep `/usr/local/bin/firecracker`, `/usr/local/bin/jailer`, `/srv/jailer` and
   their parents writable by root only. The jailer trusts its inputs.
 - Check side-channel mitigations with
@@ -607,7 +637,9 @@ The setup script reports them and changes none of them.
 | KVM errors in the VMM log on a new host kernel | See the compatibility note above; test a newer Firecracker release. |
 
 `sdbx console` is for boot debugging only: it runs outside the unit, without
-its resource limits, and with the serial device enabled.
+its resource limits, and with the serial device enabled. Its output passes
+through the same filter as `sdbx ssh`: colours and cursor movement stay,
+other escape sequences are dropped and non-ASCII bytes show as `?`.
 
 ## Maintenance
 
@@ -640,14 +672,20 @@ its resource limits, and with the serial device enabled.
 - **Egress is a destination filter.** See what
   [allowlisted egress](#allowlisted-egress-optional) does not do before
   putting anything sensitive in a slot started with `--egress`.
-- **The SSH client faces a hostile server.** It runs as `sdbx-ops` without
-  capabilities, in the slot's namespace, ignores every configuration file,
-  pins one host key and has forwarding, tunnels, local commands and host-key
-  updates switched off. A client bug still gives the guest that account (the
-  operations key, and other slots' transfers in progress). Your terminal
-  remains exposed too: an interactive `sdbx ssh` and `sdbx console` pass the
-  guest's escape sequences to it; prefer `sdbx ssh <slot> <command>` for
-  output you do not trust.
+- **The SSH client faces a hostile server.** It ignores every configuration
+  file, pins one host key and has forwarding, tunnels, local commands and
+  host-key updates switched off. A client bug gives the guest the account
+  `sdbx-ops` inside a transient service: the operations key, the transfer
+  directory of that one transfer, read access to system files (`/usr`,
+  `/etc`), and the guest's own address as the only network peer. Nothing it
+  starts survives the transfer.
+- **Guest output on your terminal is filtered, not trusted.** On a terminal,
+  `sdbx ssh` and `sdbx console` drop every escape sequence but colours,
+  cursor movement, erase, scroll region, alternate screen, cursor visibility
+  and bracketed paste (no OSC 52 clipboard writes, no title, no links, no
+  queries), and show non-ASCII bytes as `?`. Redirected to a file or a pipe,
+  `sdbx ssh <slot> <command>` passes the bytes unchanged: do not `cat` such a
+  file on a terminal. Names a guest chooses are quoted in sdbx's messages.
 - **Disk space.** A guest can fill its disk copy (up to `ROOTFS_SIZE_MIB`)
   and the VMM log (capped at the same size), on the filesystem of
   `/srv/jailer`: about 12 GiB per slot with the defaults. Put `JAIL_BASE` on
@@ -678,6 +716,7 @@ sudo rm -f /etc/systemd/system/sdbx@.service /etc/systemd/system/sdbx-egress@.se
 sudo systemctl daemon-reload
 sudo rm -rf /srv/jailer/firecracker /var/lib/sdbx /etc/sdbx /run/sdbx /run/sdbx-egress /var/log/sdbx
 sudo rm -f /usr/local/sbin/sdbx /usr/local/bin/firecracker /usr/local/bin/jailer
+sudo rm -f /etc/tmpfiles.d/sdbx-ksm.conf   # KSM stays off until the next boot
 for n in $(seq 0 7); do sudo ip netns del "sdbx-$n" 2>/dev/null; sudo deluser --system "sdbx-vm$n"; done
 sudo deluser --system sdbx-egress; sudo deluser --system sdbx-ops
 sudo apt-get remove tinyproxy          # only if sdbx-host-setup.sh installed it
