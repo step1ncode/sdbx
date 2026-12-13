@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1091,SC2001,SC2016  # sources the repo config; single-quoted bash -c on purpose
+# shellcheck disable=SC1091,SC2001,SC2016,SC1003  # sources the repo config; single-quoted bash -c on purpose
 # tests/check.sh - validation to run before every commit.
 #
 #   tests/check.sh            static checks, no root needed (seconds)
@@ -124,6 +124,35 @@ if [[ -n $mem ]] && (( mem >= mib + 256 )); then ok "MemoryMax ${mem}M >= MEM_MI
 # Version stated in the README matches the script.
 v=$(sed -n 's/^SDBX_VERSION=//p' scripts/sdbx)
 if grep -qi "this guide describes $v;" README.md; then ok "README describes $v"; else bad "README does not describe version $v"; fi
+
+# The terminal filter (sdbx _sanitize): what a shell and an editor need
+# passes intact, everything else is dropped whole, without debris.
+san_fail=""
+san() { # <description> <input> <expected>, both with printf %b escapes
+	local got want
+	got=$(printf %b "$2" | scripts/sdbx _sanitize | od -An -c | tr -s ' \n' ' ')
+	want=$(printf %b "$3" | od -An -c | tr -s ' \n' ' ')
+	[[ "$got" == "$want" ]] || san_fail+="      $1: got [$got], want [$want]"$'\n'
+}
+san "insert character (readline history)" 'a\e[1@x' 'a\e[1@x'
+san "cursor keys and position" '\e[C\e[2D\e[10;5H\e[A' '\e[C\e[2D\e[10;5H\e[A'
+san "erase and delete" '\e[K\e[2J\e[1P\e[3X' '\e[K\e[2J\e[1P\e[3X'
+san "colours, 256 and truecolor" '\e[1;31m\e[38;5;196m\e[38:2::1:2:3m\e[0m' '\e[1;31m\e[38;5;196m\e[38:2::1:2:3m\e[0m'
+san "alternate screen, cursor, bracketed paste" '\e[?1049h\e[?25l\e[?2004h\e[?1h\e=' '\e[?1049h\e[?25l\e[?2004h\e[?1h\e='
+san "save/restore cursor, reverse index" '\e7\e8\eM' '\e7\e8\eM'
+san "OSC 52 clipboard write dropped whole" 'a\e]52;c;ZWNobyBwd25lZA==\ab' 'ab'
+san "title (OSC 0, ST-terminated) dropped whole" 'a\e]0;evil\e\\b' 'ab'
+san "OSC 8 link dropped, its text kept" '\e]8;;http://x\e\\link\e]8;;\e\\' 'link'
+san "DCS (DECRQSS) dropped whole" 'a\eP$q"p\e\\b' 'ab'
+san "queries dropped whole" 'a\e[6n\e[c\e[21t\e[>4;1mb' 'ab'
+san "C1 controls in UTF-8 neutralised" 'x\xc2\x9b\xc2\x9dy' 'x????y'
+san "stray controls dropped" 'a\x07\x00\x1b\x01b' 'ab'
+if [[ -z $san_fail ]] &&
+	[[ $( (printf 'a\e[3'; sleep 0.2; printf '1mb\e]52;c;'; sleep 0.2; printf 'eA==\az') | scripts/sdbx _sanitize) == $'a\e[31mbz' ]]; then
+	ok "terminal filter: sequences kept, dropped whole, completed across reads"
+else
+	bad "terminal filter"; printf '%s' "$san_fail"
+fi
 
 # Links between the documents: every relative link names an existing file,
 # and every #anchor a heading of that file (GitHub's slugs).

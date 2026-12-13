@@ -43,6 +43,12 @@ lookup was refused by `sdbx.nft` and egress failed. The proxy now has its own
 `resolv.conf`, `/etc/sdbx/egress-resolv.conf`, installed by the setup script;
 the AppArmor local rule gains one line for it.
 
+From 0.6.2 to 0.6.3: re-run the setup script (it installs the new `sdbx`).
+The terminal filter of 0.6.1 and 0.6.2 rejected cursor movement and
+insert-character sequences and left the rest of a dropped sequence on
+screen (`[1@` while browsing shell history); sequences are now kept or
+dropped whole.
+
 ## Remote access (removed in 0.6.0)
 
 Guests are reachable only from inside their slot's network namespace, so

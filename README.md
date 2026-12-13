@@ -12,7 +12,7 @@ not another slot) unless a slot is started with an explicit HTTPS allowlist.
 - **VMM:** Firecracker v1.18.0, pinned and checksum-verified, under its jailer.
 - **Guest:** Ubuntu 24.04 userland, Firecracker CI kernel 6.18, a CLI forensics and RE [toolbox](docs/guest.md#toolbox).
 
-This guide describes 0.6.2; see the [releases](https://github.com/step1ncode/sdbx/releases).
+This guide describes 0.6.3; see the [releases](https://github.com/step1ncode/sdbx/releases).
 
 | Document | Contents |
 |---|---|
@@ -72,9 +72,10 @@ sudo sdbx console 0                     # boot debugging: serial console, no cgr
   strips execute/setuid/setgid bits, never overwrites, and writes only into a
   directory that you or root own and nobody else can modify (parents
   included, sticky `/tmp` excepted). Keep results on `noexec` storage.
-- **Your terminal sees filtered guest output.** Colours and cursor movement
-  pass; clipboard (OSC 52), title, link and other sequences are dropped,
-  non-ASCII shows as `?`. Output redirected to a file or pipe is unchanged,
+- **Your terminal sees filtered guest output.** What a shell and an editor
+  need passes (cursor movement, insert/delete, erase, colours, alternate
+  screen); clipboard (OSC 52), title, link, query and other sequences are
+  dropped whole, non-ASCII shows as `?`. Output redirected to a file or pipe is unchanged,
   so do not `cat` it on a terminal.
 - **Guests are reachable only from their namespace**: use `sudo sdbx ssh`, not
   `ssh 172.16.42.2`. `ProxyJump` from workstations needs
