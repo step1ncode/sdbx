@@ -80,7 +80,7 @@ the host's network at all.
 
 | Symptom | Where to look |
 |---|---|
-| `sdbx up` reports that the VM stopped while booting | The command prints the unit result and its last journal lines, which include the VMM log. That log is also kept in `/var/log/sdbx/sdbx-0.log`. `sudo sdbx console 0` boots the same instance in the foreground with the serial console, so kernel and systemd messages are visible. |
+| `sdbx up` reports that the VM stopped while booting | The command prints the unit result and its last journal lines (printable ASCII only), which include the VMM log. That log is also kept in `/var/log/sdbx/sdbx-0.log`. `sudo sdbx console 0` boots the same instance in the foreground with the serial console, so kernel and systemd messages are visible. |
 | `sudo sdbx ...` and `sudo ./scripts/sdbx ...` behave differently | The installed copy is older than your checkout. Re-run `sudo ./scripts/sdbx-host-setup.sh`. |
 | Egress slot refused: nftables table not loaded | `systemctl status sdbx-firewall`, then `sudo nft -c -f /etc/sdbx/sdbx.nft` to check the file. Slots without egress do not need it. |
 | Start refused: `MemoryMax` too low | Raise `MemoryMax` in `sdbx@.service` (or with `systemctl edit sdbx@.service`) to at least `MEM_MIB` + 256 MiB. |
@@ -96,7 +96,7 @@ the host's network at all.
 | KVM errors in the VMM log on a new host kernel | See the host kernel note in [security.md](security.md#host-hardening); test a newer Firecracker release. |
 
 `sdbx console` is for boot debugging only: it runs outside the unit, without
-its resource limits, and with the serial device enabled. Its output passes
+its resource limits, and with the serial output shown instead of discarded. Its output passes
 through the same filter as `sdbx ssh`: colours and cursor movement stay,
 other escape sequences are dropped and non-ASCII bytes show as `?`.
 

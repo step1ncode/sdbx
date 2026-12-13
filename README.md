@@ -59,7 +59,7 @@ sudo sdbx up 0                          # fresh VM, waits for SSH
 sudo sdbx put 0 ./sample.bin            # lands in /root/samples/
 sudo sdbx pcap 0 /var/tmp/case-42.pcap  # another terminal: everything the guest sends
 sudo sdbx ssh 0                         # root shell in the guest
-sudo sdbx ssh 0 'strings -n8 samples/sample.bin' > strings.txt   # a command, raw output
+sudo sdbx ssh 0 'strings -n8 samples/sample.bin' > strings.txt   # a command, raw output; input only if piped
 sudo sdbx get 0 /root/samples/report.json /var/tmp/case-42/
 sudo sdbx down 0                        # VM, disk, TAP and namespace destroyed
 sudo sdbx status                        # slots, state, guest address, egress
@@ -105,8 +105,9 @@ account `sdbx-vm<n>`, the jail `/srv/jailer/firecracker/sdbx-<n>` and the unit
   reach nothing.
 - Writes `vm.json`: vCPUs and memory from `sdbx.conf`, `smt: false`,
   virtio-blk and virtio-net with token-bucket limiters, `entropy`, network
-  from the kernel command line (`ip=`), `nomodule`, serial off
-  (`8250.nr_uarts=0`).
+  from the kernel command line (`ip=`), `nomodule`, serial unused by the
+  guest kernel (`8250.nr_uarts=0`). Guest root can still write to the device:
+  the launcher sends the VMM's standard output to `/dev/null`.
 
 **2. Launch** (`sdbx _launch`)
 
@@ -136,9 +137,11 @@ loaded, and stops the slot if they are not.
 **Clients.** `sdbx ssh`, `put` and `get` run `ssh`/`scp` through `systemd-run`,
 in a transient `sdbx-client-<n>-<pid>.service`: as `sdbx-ops`, joined to
 `/run/netns/sdbx-<n>`, with no capability, IPv4 only, a cgroup IP filter
-allowing the guest's address alone, empty `/home`, `/root` and `/var`,
+allowing the guest's address alone, empty `/home`, `/root`, `/var` and
+`/dev/shm`,
 `/etc/sdbx` reduced to the operations key and the pinned host key, and the
-whole cgroup killed when the transfer ends. The client ignores every config
+whole cgroup killed when the transfer ends. Its standard input is never your
+terminal (a command reads piped or redirected input only). The client ignores every config
 file and has forwarding and host-key updates off. Root only stages and
 inspects files. Details: [security.md](docs/security.md#boundaries).
 
