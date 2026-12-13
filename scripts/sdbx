@@ -7,10 +7,11 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
 
-SDBX_VERSION=0.6.1
+SDBX_VERSION=0.6.3
 CONF=/etc/sdbx/sdbx.conf
 KEYS=/etc/sdbx/keys
 ALLOWLIST=/etc/sdbx/egress.allow
+EGRESS_RESOLV=/etc/sdbx/egress-resolv.conf   # the proxy's /etc/resolv.conf
 EGRESS_RUN=/run/sdbx-egress
 EGRESS_USER=sdbx-egress
 EGRESS_PORT=3128              # in the slot's namespace, where the guest connects
@@ -39,24 +40,51 @@ on_exit() {
 # Guest output on its way to the operator's terminal. A hostile guest can
 # print escape sequences that make a terminal emulator write the clipboard
 # (OSC 52: a command the operator later pastes into a host shell), set the
-# window title, show links that lie about their target, or reach a bug of the
-# emulator. The filter keeps printable ASCII, tab, newline, carriage return,
-# backspace and the CSI sequences a shell and an editor need: cursor movement,
-# erase, scroll region, colours, alternate screen, cursor visibility and
-# bracketed paste. Every other control byte and sequence (OSC, DCS, APC, PM,
-# SOS, C1 controls, queries, window operations) is dropped, and bytes outside
-# ASCII become "?". Unbuffered, so prompts appear as they arrive. Perl is in
-# perl-base, which every Ubuntu system has.
+# window title, show links that lie about their target, answer queries into
+# the input stream, or reach a bug of the emulator.
+#
+# The filter parses every escape sequence whole and keeps it, or drops it
+# whole (no debris on screen). Kept: printable ASCII, tab, newline, carriage
+# return, backspace; the CSI sequences a shell and an editor need (cursor
+# movement and position, insert and delete, erase, scroll region, colours
+# and attributes, cursor shape and visibility, alternate screen, bracketed
+# paste, insert mode, application cursor keys); save/restore cursor, reverse
+# index, keypad modes, ASCII charset. Dropped: OSC, DCS, SOS, PM and APC
+# strings, queries, window operations, every other sequence and control
+# byte. Bytes outside ASCII become "?". Sequences cut between two reads are
+# completed by the next one. Unbuffered, so prompts appear as they arrive.
+# Perl is in perl-base, which every Ubuntu system has.
 # shellcheck disable=SC2016  # Perl, not shell
 SANITIZE='
+use strict; use warnings; no warnings "uninitialized";
 $| = 1;
-my $carry = "";
+my $csi_ok = qr/^\e\[(?:[0-9;:]{0,64}[\@A-HJKLMPSTXZ`adefmr]|\?(?:1|7|12|25|47|1047|1048|1049|2004)[hl]|4[hl]|[0-6] q)\z/;
+my $esc_ok = qr/^\e(?:[78M=>]|\(B)\z/;
+my ($carry, $skip) = ("", 0);
 while (sysread(STDIN, my $buf, 65536)) {
 	$_ = $carry . $buf;
-	$carry = s/(\e(?:\[\??[0-9;]{0,32})?)\z// ? $1 : "";
-	s{(\e\[[0-9;]{0,32}[@A-HJKLMPSTXdfmr]|\e\[\?(?:1|7|12|25|47|1047|1048|1049|2004)[hl]|[\t\n\r\x08\x20-\x7e]+)|([\x80-\xff])|.}
-	 {defined $1 ? $1 : defined $2 ? "?" : ""}gse;
-	print;
+	$carry = "";
+	if ($skip) {
+		# Inside an over-long string (OSC, DCS...): drop it up to its end.
+		if (s/^.*?(?:\a|\e\\)//s) { $skip = 0 }
+		else { $carry = /\e\z/ ? "\e" : ""; next }
+	}
+	my $out = "";
+	while (1) {
+		if (/\G([\t\n\r\x08\x20-\x7e]+)/gc) { $out .= $1; next }
+		if (/\G(\e\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e])/gc) { my $seq = $1; $out .= $seq if $seq =~ $csi_ok; next }
+		if (/\G\e[\]P_^X].*?(?:\a|\e\\)/gcs) { next }
+		# A sequence cut by the end of this read: kept for the next one.
+		if (/\G(\e(?:\[[\x30-\x3f]*[\x20-\x2f]*|[\]P_^X][^\a]*|[\x20-\x2f]*))\z/gcs) {
+			if (length($1) < 4096) { $carry = $1 } else { $skip = 1 }
+			last;
+		}
+		if (/\G(\e[\x20-\x2f]*[\x30-\x7e])/gc) { my $seq = $1; $out .= $seq if $seq =~ $esc_ok; next }
+		if (/\G[\x80-\xff]/gc) { $out .= "?"; next }
+		if (/\G./gcs) { next }
+		last;
+	}
+	print $out;
 }
 '
 sanitize() { perl -e "$SANITIZE"; }
@@ -211,6 +239,18 @@ vmm_kill() {
 # stopped by systemd with the slot.
 egress_close() {
 	rm -f "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
+}
+
+# The proxy resolves names through systemd-resolved's stub, 127.0.0.53, the
+# only DNS server sdbx.nft lets it use: whatever the host's /etc/resolv.conf
+# says (a static "nameserver 1.1.1.1", a DHCP resolver), the proxy unit sees
+# $EGRESS_RESOLV on /etc/resolv.conf, which names the stub. The file must be
+# there before the unit starts (systemd sets up the bind mount even for its
+# privileged ExecStartPre=+), and the stub must be listening.
+resolver_stub_ok() {
+	trusted_file "$EGRESS_RESOLV"
+	ss -Hlnu 'sport = :53' 2>/dev/null | grep -q '127\.0\.0\.53[:%]' ||
+		die "egress needs systemd-resolved's stub on 127.0.0.53 (systemctl enable --now systemd-resolved; DNSStubListener must not be \"no\")"
 }
 
 # Kill a leftover VMM for this slot and remove every per-instance resource.
@@ -569,6 +609,7 @@ egress_prepare() {
 	[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
 	id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 	rules_loaded || die "nftables table 'inet sdbx' is not loaded or incomplete"
+	resolver_stub_ok
 	slot_running
 
 	install -d -m 0755 -o root -g root "$EGRESS_RUN"
@@ -629,6 +670,7 @@ up() {
 		[[ -x $RELAY ]] || die "$RELAY is missing (package systemd)"
 		id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 		rules_loaded || die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
+		resolver_stub_ok
 		allowlist_filter >/dev/null
 		: >"$EGRESS_FLAG"
 	fi

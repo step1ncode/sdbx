@@ -53,7 +53,10 @@ fi
 ok "sdbx up $n --egress"
 check "the VMM runs as sdbx-vm$n" pgrep -u "$SDBX_USER-vm$n" -x firecracker
 vmm=$(pgrep -u "$SDBX_USER-vm$n" -x firecracker | head -1)
-check "in the slot's network namespace" bash -c "[[ \$(readlink /proc/$vmm/ns/net) == \$(ip netns exec sdbx-$n readlink /proc/self/ns/net) ]]"
+# Quoted: unquoted, the right side of == is a pattern, and "net:[4026...]"
+# holds a bracket expression.
+check "in the slot's network namespace (ip netns identify: $(ip netns identify "$vmm" 2>/dev/null))" \
+	bash -c "[[ \$(ip netns identify $vmm) == 'sdbx-$n' && \"\$(readlink /proc/$vmm/ns/net)\" != \"\$(readlink /proc/1/ns/net)\" ]]"
 check "confined to its jail (sees the guest disk, not the host's /etc)" bash -c "[[ -e /proc/$vmm/root/rootfs.ext4 && ! -e /proc/$vmm/root/etc/passwd ]]"
 check "with no capability" bash -c "[[ \$(awk '/^CapEff/{print \$2}' /proc/$vmm/status) == 0000000000000000 ]]"
 check "the guest answers on SSH" g true

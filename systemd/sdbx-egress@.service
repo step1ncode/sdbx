@@ -37,6 +37,11 @@ ProcSubset=pid
 PrivateIPC=yes
 TimeoutStopSec=5
 ProtectSystem=strict
+# The proxy's /etc/resolv.conf names the systemd-resolved stub, the only DNS
+# server sdbx.nft and the IP filter let it use, whatever the host's own
+# /etc/resolv.conf says. A static file installed by the setup script: the
+# bind mount is set up before ExecStartPre= runs, even with "+".
+BindReadOnlyPaths=/etc/sdbx/egress-resolv.conf:/etc/resolv.conf
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

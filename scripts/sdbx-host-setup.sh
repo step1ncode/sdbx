@@ -63,18 +63,25 @@ if [[ $EGRESS_PROXY == yes ]]; then
 	fi
 	# Ubuntu's apparmor package confines /usr/bin/tinyproxy to its default
 	# configuration paths, which would deny the per-slot configuration and
-	# filter that sdbx writes. Allow exactly those two files, through the
-	# profile's local include, and reload the profile.
+	# files that sdbx writes for each slot (configuration, allowlist filter),
+	# and the resolver file bound on its /etc/resolv.conf. Allow exactly those, through
+	# the profile's local include, one line each so an upgrade adds what is
+	# new, and reload the profile.
 	if [[ -f /etc/apparmor.d/tinyproxy ]]; then
 		aa_local=/etc/apparmor.d/local/tinyproxy
-		if ! grep -qs '/run/sdbx-egress/' "$aa_local"; then
-			install -d -m 0755 -o root -g root /etc/apparmor.d/local
-			printf '%s\n' \
-				'# Added by sdbx-host-setup.sh: per-slot configuration and allowlist filter.' \
-				'/run/sdbx-egress/slot-*.conf r,' \
-				'/run/sdbx-egress/slot-*.filter r,' >>"$aa_local"
-			info "allowed tinyproxy to read /run/sdbx-egress/slot-* ($aa_local)"
-		fi
+		install -d -m 0755 -o root -g root /etc/apparmor.d/local
+		grep -qs '^# Added by sdbx-host-setup.sh' "$aa_local" ||
+			echo '# Added by sdbx-host-setup.sh: per-slot files of the sdbx egress proxy.' >>"$aa_local"
+		for rule in \
+			'/run/sdbx-egress/slot-*.conf r,' \
+			'/run/sdbx-egress/slot-*.filter r,' \
+			'/etc/sdbx/egress-resolv.conf r,' \
+			; do
+			if ! grep -qxF "$rule" "$aa_local"; then
+				echo "$rule" >>"$aa_local"
+				info "allowed tinyproxy: $rule ($aa_local)"
+			fi
+		done
 		if [[ -d /sys/kernel/security/apparmor ]] && command -v apparmor_parser >/dev/null; then
 			apparmor_parser -r /etc/apparmor.d/tinyproxy ||
 				die "could not reload the AppArmor profile of tinyproxy"
@@ -203,6 +210,8 @@ install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress@.service" "/etc/syste
 install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress-relay@.socket" "/etc/systemd/system/sdbx-egress-relay@.socket"
 install -o root -g root -m 0644 "$REPO/systemd/sdbx-egress-relay@.service" "/etc/systemd/system/sdbx-egress-relay@.service"
 # Hosts that guests started with --egress may reach. Empty until you fill it.
+# The egress proxy's /etc/resolv.conf (bound by sdbx-egress@.service).
+install -o root -g root -m 0644 "$REPO/etc/egress-resolv.conf" /etc/sdbx/egress-resolv.conf
 [[ -f /etc/sdbx/egress.allow ]] || install -o root -g root -m 0644 "$REPO/etc/egress.allow" /etc/sdbx/egress.allow
 systemctl daemon-reload
 systemctl enable sdbx-firewall.service

@@ -39,6 +39,7 @@ mkdir -p /tmp/img/root/.ssh /tmp/img/etc; : >/tmp/img/etc/environment
 sed "s|^JAIL_BASE=.*|JAIL_BASE=\"$W/jail\"|; s|^SDBX_STATE=.*|SDBX_STATE=\"$W\"|; s|^EGRESS_PROXY=.*|EGRESS_PROXY=\"yes\"|" \
 	/repo/etc/sdbx.conf >/etc/sdbx/sdbx.conf
 echo "example.com" >/etc/sdbx/egress.allow
+install -m 0644 /repo/etc/egress-resolv.conf /etc/sdbx/egress-resolv.conf
 sed '$d' /repo/scripts/sdbx >/usr/local/sbin/sdbx
 cat >>/usr/local/sbin/sdbx <<'EOF'
 mount() { cp -a /tmp/img/. "${@: -1}/"; }; umount() { rm -rf "${1:?}"/*; }; mountpoint() { return 1; }; systemctl() { return 0; }
@@ -198,13 +199,11 @@ timeout 3 sdbx pcap 3 /tmp/c.pcap >/dev/null 2>&1
 check "pcap captured the guest's packets" bash -c '[[ $(stat -c %s /tmp/c.pcap) -gt 100 ]]'
 
 echo "--- egress: relay socket in the namespace, proxy on host loopback"
-check "sdbx _egress_prepare 3" sdbx _egress_prepare 3
-grep -E '^(Listen|Allow|Port)' /run/sdbx-egress/slot-3.conf; ls -ld / /run /run/sdbx-egress; ls -l /run/sdbx-egress; setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups cat /run/sdbx-egress/slot-3.conf >/dev/null && echo "sdbx-egress can read it"
-# The host kernel enforces Ubuntu's AppArmor profile for /usr/bin/tinyproxy;
-# its sdbx local rule is loaded by sdbx-host-setup.sh on a real host. Run a
-# copy at another path so that profile does not attach in this container.
-cp /usr/bin/tinyproxy /usr/local/bin/tinyproxy-unconfined
-# The unit's AmbientCapabilities=CAP_NET_BIND_SERVICE, for port 842.
+# The container's /etc/resolv.conf is Docker's copy of the host's, typically a
+# public or LAN resolver and not the stub: as on a host with a static
+# resolv.conf, the proxy must resolve anyway, through its own file.
+check "control: the container's resolv.conf does not name the stub" bash -c '! grep -q "^nameserver 127.0.0.53" /etc/resolv.conf'
+check_not "sdbx _egress_prepare refuses without a resolver on 127.0.0.53" sdbx _egress_prepare 3
 # A stand-in for the systemd-resolved stub on 127.0.0.53, relaying to the
 # container's resolver: the only DNS server sdbx.nft lets the proxy use.
 upstream=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)
@@ -219,14 +218,22 @@ while True:
     except OSError: pass
 PY
 stub=$!
-cp /etc/resolv.conf /tmp/resolv.conf.orig; echo "nameserver 127.0.0.53" >/etc/resolv.conf
 sleep 0.5
+check "sdbx _egress_prepare 3" sdbx _egress_prepare 3
+grep -E '^(Listen|Allow|Port)' /run/sdbx-egress/slot-3.conf; ls -ld / /run /run/sdbx-egress; ls -l /run/sdbx-egress; setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups cat /run/sdbx-egress/slot-3.conf >/dev/null && echo "sdbx-egress can read it"
+# The host kernel enforces Ubuntu's AppArmor profile for /usr/bin/tinyproxy;
+# its sdbx local rule is loaded by sdbx-host-setup.sh on a real host. Run a
+# copy at another path so that profile does not attach in this container.
+cp /usr/bin/tinyproxy /usr/local/bin/tinyproxy-unconfined
+# The unit's AmbientCapabilities=CAP_NET_BIND_SERVICE, for port 842.
 check_not "the proxy account cannot query a public DNS server directly" \
 	setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups python3 -c "
 import socket,sys; u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.settimeout(2)
 u.sendto(bytes.fromhex('abcd01000001000000000000076578616d706c6503636f6d0000010001'),('1.1.1.1',53)); u.recv(512)"
 check_not "nor one on a private network" setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups tcpconn 10.0.0.1 53
-check "but resolves through the local stub" setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups python3 -c "import socket;socket.getaddrinfo('example.com',443)"
+check "but may query the stub on 127.0.0.53" setpriv --reuid sdbx-egress --regid sdbx-egress --clear-groups python3 -c "
+import socket,sys; u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); u.settimeout(5)
+u.sendto(bytes.fromhex('abcd01000001000000000000076578616d706c6503636f6d0000010001'),('127.0.0.53',53)); u.recv(512)"
 # The real units, with two test drop-ins: the slot unit only has to be active
 # (vmm_emu.py plays the VMM), and the proxy is the copy above.
 cp /repo/systemd/* /etc/systemd/system/
@@ -244,7 +251,9 @@ check "sdbx-egress-relay@3.socket starts in the namespace" systemctl start sdbx-
 systemctl --no-pager status sdbx-egress@3.service 2>&1 | tail -3
 tp=$(systemctl show -p MainPID --value sdbx-egress@3.service)
 check "the proxy runs as sdbx-egress" bash -c "[[ \$(ps -o user= -p $tp) == sdbx-egress ]]"
-check "in a PID namespace of its own" bash -c "[[ \$(readlink /proc/$tp/ns/pid) != \$(readlink /proc/1/ns/pid) ]]"
+check "control: namespace links compare equal for the same process" bash -c "[[ \"\$(readlink /proc/$tp/ns/net)\" == \"\$(readlink /proc/1/ns/net)\" ]]"
+check "in a PID namespace of its own" bash -c "[[ \"\$(readlink /proc/$tp/ns/pid)\" != \"\$(readlink /proc/1/ns/pid)\" ]]"
+check "and sees a resolv.conf that names the stub only" bash -c "[[ \$(nsenter -t $tp -m grep '^nameserver' /etc/resolv.conf) == 'nameserver 127.0.0.53' ]]"
 check "with IPv4 sockets only" bash -c '[[ $(systemctl show -p RestrictAddressFamilies --value sdbx-egress@3.service) == AF_INET ]]'
 check "the relay too" bash -c '[[ $(systemctl show -p RestrictAddressFamilies --value sdbx-egress-relay@3.service) == AF_INET ]]'
 sleep 2
@@ -282,7 +291,7 @@ check "and removes the proxy configuration" bash -c '[[ ! -e /run/sdbx-egress/sl
 rm -rf /etc/systemd/system/sdbx@3.service.d; systemctl daemon-reload
 check "sdbx _egress_prepare 3 again (for the checks below)" sdbx _egress_prepare 3
 
-kill $stub 2>/dev/null; cp /tmp/resolv.conf.orig /etc/resolv.conf
+kill $stub 2>/dev/null
 check "egress rules complete" nft list chain inet sdbx proxy_out
 nft flush chain inet sdbx proxy_out
 check_not "a flushed proxy_out chain counts as missing (egress refused)" sdbx _egress_prepare 3
