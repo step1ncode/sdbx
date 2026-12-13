@@ -362,7 +362,8 @@ SLOT  STATE      GUEST            NETNS       EGRESS
       <li><h3>The guest kernel is an unsigned CI build</h3><p>The checksum pin protects against change, not against the origin. For a stricter chain, build the kernel yourself.</p></li>
       <li><h3>A shared host is a weaker host</h3><p>The sandbox shares CPU caches and a kernel with everything else on the machine. Use a dedicated host, disable SMT and KSM, and keep microcode current.</p></li>
       <li><h3>Egress trusts the requested name</h3><p>The proxy does not compare the name it allowed with the TLS server name inside the tunnel. On a CDN, an allowed name can be a door to its neighbours. List dedicated API hosts.</p></li>
-      <li><h3>The host's SSH client faces the guest</h3><p>It runs as root against a server the guest controls. Its features are switched off and one host key is pinned, but it is still a parser fed hostile input.</p></li>
+      <li><h3>The host's SSH client faces the guest</h3><p>It runs as an unprivileged account without capabilities, inside the slot's namespace, against a server the guest controls. Its features are switched off and one host key is pinned, but it is still a parser fed hostile input, and so is your terminal.</p></li>
+      <li><h3>Disk space is shared</h3><p>A guest can fill its disk copy and the VMM log. Put the jails on a filesystem of their own, or under a quota.</p></li>
       <li><h3>No remote access through the host</h3><p>Guests are reachable only from their namespace, so analysts use <code>sudo sdbx ssh</code> on the host. sdbx 0.5.0 kept <code>ProxyJump</code> to guests; use it if you need that.</p></li>
     </ul>
   </div>

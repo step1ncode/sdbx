@@ -5,6 +5,11 @@ Documentation=https://github.com/firecracker-microvm/firecracker/blob/main/docs/
 # network namespace. Egress slots depend on them through sdbx-egress@.service.
 
 [Service]
+# No sandboxing option that gives this service its own mount namespace
+# (PrivateTmp=, ProtectSystem=, ProtectHome=, ReadOnlyPaths=, ...): "ip netns
+# add" in _prepare bind-mounts the slot's namespace on /run/netns, and that
+# mount must be visible to the rest of the host ("sdbx ssh", the egress
+# relay). Confinement of the VMM comes from the jailer instead.
 # "sdbx _launch" starts the jailer, then stays in the foreground for as long
 # as the VMM lives. systemd therefore supervises a process it started itself.
 # Do not use Type=forking here: the jailer forks before it starts the VMM, and

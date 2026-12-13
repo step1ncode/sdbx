@@ -8,11 +8,19 @@ After=sdbx-egress@%i.service
 # Receives the listening socket from sdbx-egress-relay@%i.socket (inside the
 # slot's namespace) and copies each connection, byte for byte, to the slot's
 # proxy on the host's loopback. It parses nothing the guest sends.
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 127.42.%i.1:3128
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 127.42.%i.1:842
 User=sdbx-egress
 Group=sdbx-egress
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+# Every slot's proxy and relay run as sdbx-egress. Each unit gets its own PID
+# namespace, a private view of /proc and of System V IPC, so a compromised
+# proxy cannot see, signal or trace another slot's processes.
+PrivatePIDs=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateIPC=yes
+TimeoutStopSec=5
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

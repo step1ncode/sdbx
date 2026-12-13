@@ -38,6 +38,7 @@ Every control that matters is therefore outside the guest.
 | VMM to host | Jailer: chroot and `pivot_root`, PID namespace, a network namespace of its own (`--netns`), a distinct unprivileged uid and gid per slot, seccomp filters, no API socket (`--no-api`) | A VMM escape acting as root, seeing the host filesystem or the host's network stack, or reaching another slot's VMM |
 | Resources | systemd cgroup v2 limits (`MemoryMax`, `CPUQuota`, `TasksMax`), virtio rate limiters | A sample starving the host of memory, CPU, disk or network |
 | Network | The guest link ends inside the slot's own network namespace, which has no other interface and no route: the host's network namespace has no interface towards any guest | Any connection from a guest to the host, through it, or to another slot, whatever the host firewall, ufw, Docker or `net.ipv4.ip_forward` say |
+| Host clients | `ssh`, `scp` run inside the slot's namespace as the account `sdbx-ops`, without capabilities; root only stages and checks files | A hostile SSH server exploiting a client bug to act as root on the host |
 | Persistence | Read-only golden image, throwaway copy per start | Anything surviving from one analysis to the next |
 
 Three consequences of that model are worth stating plainly:
@@ -117,7 +118,9 @@ namespace, so `ProxyJump` access to guest addresses is gone (see
 [Remote access](#remote-access-removed-in-060)) and the host has no
 `sdbx-veth<n>` interfaces any more. Egress slots use the new units
 `sdbx-egress-relay@.socket` and `sdbx-egress-relay@.service`, which the setup
-script installs.
+script installs. `ssh`, `scp` now run as the new account `sdbx-ops`, which the
+setup script creates and allows to read the operations key. The egress proxy
+moved to port 842 on loopback and resolves names through systemd-resolved only.
 
 ## Daily use
 
@@ -158,7 +161,11 @@ one per line. Nothing is printed for non-interactive sessions, so `scp` and
 out of a guest are hostile: store them on a `noexec` filesystem and never open
 them with tools on the host. `sdbx get` keeps regular files and directories
 only, removes every execute, setuid and setgid bit, and refuses to overwrite
-anything that already exists in the destination.
+anything that already exists in the destination. The destination must belong
+to you or to root and must not be writable by anyone else, nor may any of its
+parents (sticky directories such as `/tmp` excepted): root writes into it, and
+someone else able to change it could redirect those writes. `sdbx put` copies
+regular files only.
 
 ### Allowlisted egress (optional)
 
@@ -192,22 +199,29 @@ What enforces it:
   `systemd-socket-proxyd`, receives that socket and copies each connection,
   byte for byte, to the slot's proxy. Only the stream crosses; no packet does.
 - **A proxy per slot.** `sdbx-egress@<n>.service` runs one tinyproxy instance
-  on the host's loopback, `127.42.<n>.1:3128`. It allows `CONNECT` to port 443
+  on the host's loopback, `127.42.<n>.1:842`. It allows `CONNECT` to port 443
   of a listed name and answers 403 to everything else, including address
-  literals and plain HTTP.
+  literals. The port is below 1024, so no unprivileged host user can bind it
+  first; binding it is the proxy's only capability.
 - **Nothing else on the host can use the proxy.** nftables rejects every
-  connection to `127.42.0.0/16:3128` that does not come from the account
+  connection to `127.42.0.0/16:842` that does not come from the account
   `sdbx-egress`, which runs the relay. Root is refused too.
 - **The proxy account cannot go where the guest must not.** nftables limits
-  the account `sdbx-egress` to the proxies on loopback, DNS and tcp/443 towards
-  public IPv4 addresses. A listed name that resolves to a private, loopback or
-  link-local address (your intranet, a cloud metadata service) is rejected and
-  logged with the prefix `sdbx egress reject:`.
+  the account `sdbx-egress` to the proxies on loopback, DNS through the
+  host's systemd-resolved stub (`127.0.0.53`), and tcp/443 towards public IPv4
+  addresses. Non-public destinations are refused before any port is
+  considered: a listed name that resolves to a private, loopback or
+  link-local address (your intranet, a cloud metadata service), or a DNS
+  server on an internal network, is rejected and logged with the prefix
+  `sdbx egress reject:`. A host that does not resolve through
+  systemd-resolved needs that rule adapted.
 - **Fail closed.** An egress slot does not start without the nftables table,
   the proxy stops when `sdbx-firewall.service` stops, and a running egress
   slot is stopped within a second if the table disappears.
-- **The proxy and the relay are confined.** Their units have no capabilities,
-  a read-only view of the host, a private `/tmp` and a system-call filter.
+- **The proxy and the relay are confined.** Their units have a read-only view
+  of the host, a private `/tmp`, a system-call filter, and a PID namespace,
+  `/proc` view and IPC namespace of their own: although every slot's proxy
+  runs as `sdbx-egress`, one cannot see, signal or trace another's.
   On Ubuntu, AppArmor also confines tinyproxy; the setup script allows it to
   read the two per-slot files sdbx writes, and nothing more.
 - **In the guest**, `https_proxy` is set for every SSH session and the banner
@@ -261,8 +275,15 @@ the host's network at all.
 - With `EGRESS_PROXY="yes"`: installs tinyproxy, and lets Ubuntu's AppArmor
   profile for it read the per-slot configuration and filter
   (`/etc/apparmor.d/local/tinyproxy`).
-- Creates the account `sdbx-egress` for the optional proxy. It exists even
-  when egress is disabled, because the firewall rules name it.
+- Creates the account `sdbx-egress` for the optional proxy and relay. It
+  exists even when egress is disabled, because the firewall rules name it.
+- Creates the account `sdbx-ops`, which runs `ssh` and `scp` towards the
+  guests. It may read the operations key (`/etc/sdbx/keys`, `root:sdbx-ops`)
+  and use `/var/lib/sdbx/transfer`, nothing else.
+- Checks that every sdbx account, new or existing, is a system account with
+  no login shell and a primary group of its own with no other member, and
+  that no two of them share a uid or gid. It stops otherwise, rather than
+  hand an account's rights to something else.
 - Keeps the golden image directory readable by root only: the image holds the
   SSH host key of the guests.
 - Fetches the guest kernel from the Firecracker CI artifacts, series 6.18 (the
@@ -414,11 +435,14 @@ serial console is disabled (`8250.nr_uarts=0`), as upstream recommends for
 production.
 
 **Cleanup.** Runs when the unit stops, fails, or when the guest powers itself
-off. It kills any VMM left, copies the VMM log to `/var/log/sdbx/sdbx-<n>.log`,
+off. It kills every process of the slot's account (the VMM is identified by
+its uid, never by a PID file the VMM could rewrite), copies the VMM log to `/var/log/sdbx/sdbx-<n>.log`,
 prints its tail to the journal, deletes the network namespace (with the TAP
-device in it) and removes the whole jail, disk included. The jail was writable by the VMM, so the log is treated
-as hostile: it is read only if it is a regular file (never through a symlink),
-capped at 1 MiB and stripped of control characters.
+device in it) and removes the whole jail, disk included. The jail was
+writable by the VMM, so the log is treated as hostile: it is opened first and
+judged by what was opened (a regular file with one link, at its own path, so
+a symlink to a root-only file is refused even if swapped in at the last
+moment), capped at 1 MiB and stripped of control characters.
 
 ### Egress confinement (`etc/sdbx.nft`)
 
@@ -438,19 +462,19 @@ table inet sdbx {
 
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
-		ip daddr 127.42.0.0/16 tcp dport 3128 meta skuid != "sdbx-egress" counter reject
-		meta skuid "sdbx-egress" jump proxy_out
+		ip daddr 127.42.0.0/16 tcp dport 842 meta skuid != "sdbx-egress" counter reject
+		meta skuid "sdbx-egress" jump proxy_out comment "sdbx: output"
 	}
 
 	chain proxy_out {
-		oifname "lo" ip daddr 127.42.0.0/16 tcp dport 3128 accept
-		oifname "lo" ip saddr 127.42.0.0/16 tcp sport 3128 accept
-		meta l4proto { tcp, udp } th dport 53 accept
+		oifname "lo" ip daddr 127.42.0.0/16 tcp dport 842 accept
+		oifname "lo" ip saddr 127.42.0.0/16 tcp sport 842 accept
+		oifname "lo" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		meta nfproto ipv6 counter reject
 		ip daddr @not_public limit rate 5/second burst 10 packets log prefix "sdbx egress reject: "
 		ip daddr @not_public counter reject
 		tcp dport 443 accept
-		counter reject
+		counter reject comment "sdbx: proxy_out"
 	}
 }
 ```
@@ -458,11 +482,38 @@ table inet sdbx {
 The first rule keeps every host process, root included, away from the
 per-slot proxies on loopback: only the relay, which runs as `sdbx-egress`,
 connects to them. `proxy_out` then limits that account, which the relay and
-the proxy share, to those proxies, DNS, and TLS towards public IPv4
-addresses. A `reject` verdict is final across all netfilter tables, so these
+the proxy share, to those proxies, the systemd-resolved stub, and TLS towards
+public IPv4 addresses. The last rule of each chain carries a comment that
+sdbx looks for: a chain emptied with `nft flush chain` counts as missing,
+and egress slots stop. A `reject` verdict is final across all netfilter tables, so these
 rules hold whatever ufw or Docker add. If you manage the host firewall with a
 file that flushes the ruleset, include `/etc/sdbx/sdbx.nft` from it:
 otherwise egress slots stop, while other slots are not affected.
+
+## Validation before a commit
+
+`tests/check.sh` runs in seconds without root: bash syntax and shellcheck on
+every script, `systemd-analyze verify` on the units, `nft -c` on the rules
+(in a container when not root), the AppArmor rule compiled against Ubuntu's
+tinyproxy profile, the shipped `sdbx.conf` against sdbx's own checks, a guard
+that `sdbx@.service` keeps the host's mount namespace, the version in this
+guide, and repository policy (no changelog file in the tree, no AI
+`Co-Authored-By` trailer).
+
+`tests/check.sh --kernel` adds `tests/netns-test.sh`, run in a disposable
+privileged Docker container against the host kernel. It drives the real
+`sdbx _prepare`, `_cleanup`, `_egress_prepare`, `ssh`, `put`, `get` and
+`pcap`, the real `sdbx.nft`, tinyproxy and `systemd-socket-proxyd`, with a
+real `sshd` behind a TAP forwarder that stands in for Firecracker. It checks
+that a guest reaches nothing but its namespace, with or without the
+nftables table, that clients run as `sdbx-ops`, that egress lets through
+listed names only, and that cleanup finds the VMM by its account. It does not
+boot Firecracker: the acceptance tests below remain the last word.
+
+```
+tests/check.sh             # before every commit
+tests/check.sh --kernel    # before every push, and after kernel or network changes
+```
 
 ## Acceptance tests
 
@@ -485,6 +536,7 @@ timeout 5 bash -c '</dev/tcp/172.16.42.2/22' || echo unreachable   # unreachable
 
 # The VMM is confined.
 ps -o user=,group=,pid=,args= -C firecracker                 # sdbx-vm0 sdbx-vm0, --id sdbx-0
+sudo sdbx ssh 0 'sleep 5' & sleep 1; ps -o user= -C ssh; wait # sdbx-ops
 sudo ip netns exec sdbx-0 ip -br addr                        # lo DOWN; sdbx-tap0 172.16.42.1/30; nothing else
 sudo ip -n sdbx-0 route                                      # only 172.16.42.0/30, no default route
 sudo readlink /proc/$(pgrep -x firecracker)/ns/net /proc/1/ns/net   # two different namespaces
@@ -544,6 +596,8 @@ The setup script reports them and changes none of them.
 | Egress slot refused: nftables table not loaded | `systemctl status sdbx-firewall`, then `sudo nft -c -f /etc/sdbx/sdbx.nft` to check the file. Slots without egress do not need it. |
 | Start refused: `MemoryMax` too low | Raise `MemoryMax` in `sdbx@.service` (or with `systemctl edit sdbx@.service`) to at least `MEM_MIB` + 256 MiB. |
 | VM runs, SSH does not answer | `sudo ip -n sdbx-0 addr show sdbx-tap0` (expect `172.16.42.1/30`, state `UP` once the VMM runs), then `sudo sdbx console 0`. SSH to a guest works only from inside its namespace: use `sudo sdbx ssh 0`, not `ssh 172.16.42.2`. |
+| `sdbx get` refuses the destination | It, or a parent, belongs to someone other than you or root, or is writable by others. Copy into a directory of your own with mode `0700`, then move the files as you need. |
+| Egress: names do not resolve | The proxy may use only the systemd-resolved stub, `127.0.0.53`. Check `resolvectl status`; on a host without systemd-resolved, adapt the DNS rule of `proxy_out` in `sdbx.nft`. |
 | Egress: tinyproxy cannot open its configuration | AppArmor denies it: `journalctl -k -g 'apparmor="DENIED"' -g tinyproxy`. Re-run the setup script, which adds the sdbx paths to `/etc/apparmor.d/local/tinyproxy` and reloads the profile. |
 | Start refused: account `sdbx-vm<n>` is missing | The slot number is above what the setup script created accounts for. Re-run `sudo ./scripts/sdbx-host-setup.sh` after changing `MAX_SLOTS`. |
 | `sdbx up --egress` refuses to start | The message says why: `EGRESS_PROXY` is not `"yes"`, `/etc/sdbx/egress.allow` lists no host, has an entry that is not a host name, or is writable by someone other than root. |
@@ -586,11 +640,19 @@ its resource limits, and with the serial device enabled.
 - **Egress is a destination filter.** See what
   [allowlisted egress](#allowlisted-egress-optional) does not do before
   putting anything sensitive in a slot started with `--egress`.
-- **The SSH client on the host runs as root** and talks to a server controlled
-  by the guest. It ignores every configuration file, pins one host key and has
-  forwarding, tunnels, local commands and host-key updates switched off, but
-  it remains a parser exposed to hostile input, and so does your terminal when
-  a guest prints to it.
+- **The SSH client faces a hostile server.** It runs as `sdbx-ops` without
+  capabilities, in the slot's namespace, ignores every configuration file,
+  pins one host key and has forwarding, tunnels, local commands and host-key
+  updates switched off. A client bug still gives the guest that account (the
+  operations key, and other slots' transfers in progress). Your terminal
+  remains exposed too: an interactive `sdbx ssh` and `sdbx console` pass the
+  guest's escape sequences to it; prefer `sdbx ssh <slot> <command>` for
+  output you do not trust.
+- **Disk space.** A guest can fill its disk copy (up to `ROOTFS_SIZE_MIB`)
+  and the VMM log (capped at the same size), on the filesystem of
+  `/srv/jailer`: about 12 GiB per slot with the defaults. Put `JAIL_BASE` on
+  a filesystem of its own, or under a project quota, so that a sample cannot
+  starve the host.
 - **Memory acquisition.** Removing `--no-api` and adding an API socket allows
   pausing the VM and writing a full memory snapshot for forensics, at the cost
   of one more interface to protect.
@@ -617,7 +679,7 @@ sudo systemctl daemon-reload
 sudo rm -rf /srv/jailer/firecracker /var/lib/sdbx /etc/sdbx /run/sdbx /run/sdbx-egress /var/log/sdbx
 sudo rm -f /usr/local/sbin/sdbx /usr/local/bin/firecracker /usr/local/bin/jailer
 for n in $(seq 0 7); do sudo ip netns del "sdbx-$n" 2>/dev/null; sudo deluser --system "sdbx-vm$n"; done
-sudo deluser --system sdbx-egress
+sudo deluser --system sdbx-egress; sudo deluser --system sdbx-ops
 sudo apt-get remove tinyproxy          # only if sdbx-host-setup.sh installed it
 sudoedit /etc/apparmor.d/local/tinyproxy   # remove the two /run/sdbx-egress/ lines
 ```

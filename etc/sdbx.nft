@@ -9,8 +9,12 @@
 # What remains on the host is the egress path of slots started with
 # "sdbx up --egress":
 #   guest -> relay   a socket held by systemd inside the slot's namespace
-#   relay -> proxy   127.42.<slot>.1:3128 on loopback, for sdbx-egress only
-#   proxy -> world   tcp/443 to public IPv4 addresses, plus DNS. Nothing else.
+#   relay -> proxy   127.42.<slot>.1:842 on loopback, for sdbx-egress only
+#   proxy -> world   tcp/443 to public IPv4 addresses, and DNS through the
+#                    host's systemd-resolved stub (127.0.0.53). Nothing else.
+#
+# The last rule of each chain carries a comment that sdbx checks for: a chain
+# emptied by "nft flush chain" counts as missing, and egress fails closed.
 #
 # A reject or drop verdict is final in netfilter, so these rules hold whatever
 # other tables decide. Without this table no egress slot starts, and a running
@@ -36,22 +40,24 @@ table inet sdbx {
 		type filter hook output priority filter - 10; policy accept;
 		# The per-slot proxies listen on loopback. No host process may use
 		# them, root included: only the relay, which runs as sdbx-egress.
-		ip daddr 127.42.0.0/16 tcp dport 3128 meta skuid != "sdbx-egress" counter reject
-		meta skuid "sdbx-egress" jump proxy_out
+		ip daddr 127.42.0.0/16 tcp dport 842 meta skuid != "sdbx-egress" counter reject
+		meta skuid "sdbx-egress" jump proxy_out comment "sdbx: output"
 	}
 
 	# The relay and the proxy run as the account sdbx-egress. Even if one of
 	# them is misconfigured or compromised, that account can only reach the
-	# proxies on loopback, resolve names and open TLS connections to public
-	# addresses.
+	# proxies on loopback, resolve names through the local stub resolver and
+	# open TLS connections to public addresses. Non-public destinations are
+	# refused before any other port is considered: DNS servers on internal
+	# networks are out of reach too.
 	chain proxy_out {
-		oifname "lo" ip daddr 127.42.0.0/16 tcp dport 3128 accept
-		oifname "lo" ip saddr 127.42.0.0/16 tcp sport 3128 accept
-		meta l4proto { tcp, udp } th dport 53 accept
+		oifname "lo" ip daddr 127.42.0.0/16 tcp dport 842 accept
+		oifname "lo" ip saddr 127.42.0.0/16 tcp sport 842 accept
+		oifname "lo" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		meta nfproto ipv6 counter reject
 		ip daddr @not_public limit rate 5/second burst 10 packets log prefix "sdbx egress reject: "
 		ip daddr @not_public counter reject
 		tcp dport 443 accept
-		counter reject
+		counter reject comment "sdbx: proxy_out"
 	}
 }

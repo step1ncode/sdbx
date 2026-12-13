@@ -13,7 +13,10 @@ KEYS=/etc/sdbx/keys
 ALLOWLIST=/etc/sdbx/egress.allow
 EGRESS_RUN=/run/sdbx-egress
 EGRESS_USER=sdbx-egress
-EGRESS_PORT=3128
+EGRESS_PORT=3128              # in the slot's namespace, where the guest connects
+EGRESS_PROXY_PORT=842         # the proxy on host loopback: below 1024, so no
+                              # unprivileged host user can take it first
+OPS_USER=sdbx-ops             # unprivileged account of the guest-facing clients
 TINYPROXY=/usr/bin/tinyproxy
 RELAY=/usr/lib/systemd/systemd-socket-proxyd
 FIRECRACKER=/usr/local/bin/firecracker
@@ -72,12 +75,14 @@ load_conf() {
 	[[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ && ${#SDBX_USER} -le 26 ]] ||
 		die "SDBX_USER is not a valid account name prefix (at most 26 characters)"
 	[[ $JAIL_BASE == /* && $SDBX_STATE == /* ]] || die "JAIL_BASE and SDBX_STATE must be absolute paths"
+	# Files on their way into or out of a guest, handled by $OPS_USER.
+	TRANSFER="$SDBX_STATE/transfer"
 }
 
 # Derive every per-slot name and address from the slot number.
 slot_vars() {
 	local n=${1:-}
-	[[ $n =~ ^[0-9]+$ ]] || die "slot must be a number"
+	[[ $n =~ ^[0-9]{1,2}$ ]] || die "slot must be a number between 0 and 63"
 	n=$((10#$n))
 	(( n < MAX_SLOTS && n < 64 )) || die "slot must be between 0 and $((MAX_SLOTS - 1))"
 	SLOT=$n
@@ -128,18 +133,24 @@ ssh_opts() {
 	)
 }
 
-# Print the PID of this slot's VMM if it is alive. The PID file lives in the
-# jail, where a compromised VMM can rewrite it: the PID is used only if that
-# process runs as this slot's VMM account with this slot's id on its command line, so
-# the worst a forged file can do is point at the VMM itself.
-vmm_pid() {
-	local pid f=$ROOT/firecracker.pid
-	[[ -f $f && ! -L $f ]] || return 1
-	pid=$(head -c 16 "$f")
-	[[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 1
-	[[ $(stat -c %U "/proc/$pid" 2>/dev/null) == "$VMM_USER" ]] || return 1
-	tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- "--id $ID " || return 1
-	echo "$pid"
+# The slot's VMM is identified by its account: every process running as
+# $VMM_USER is this slot's VMM (or a thread of it), and nothing else runs as
+# that account. Nothing written in the jail, such as a PID file the VMM could
+# forge, is trusted.
+vmm_uid() { id -u "$VMM_USER" 2>/dev/null; }
+vmm_alive() {
+	local uid
+	uid=$(vmm_uid) || return 1
+	pgrep -U "$uid" >/dev/null
+}
+
+# Kill every process of this slot's VMM account and wait until none is left.
+vmm_kill() {
+	local uid
+	uid=$(vmm_uid) || return 0
+	pkill -KILL -U "$uid" 2>/dev/null || true
+	for _ in {1..50}; do vmm_alive || return 0; sleep 0.1; done
+	die "processes of $VMM_USER survived SIGKILL; not touching the jail of $ID"
 }
 
 # Close this slot's egress: its proxy files. The relay and the proxy are
@@ -150,13 +161,11 @@ egress_close() {
 
 # Kill a leftover VMM for this slot and remove every per-instance resource.
 remove_instance() {
-	local pid
-	if pid=$(vmm_pid); then
-		kill -KILL "$pid" 2>/dev/null || true
-		for _ in {1..50}; do [[ -d /proc/$pid ]] || break; sleep 0.1; done
-	fi
+	vmm_kill
 	egress_close
-	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT"; fi
+	# A failing umount must not stop the cleanup; rm below never crosses
+	# into a mount (--one-file-system).
+	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT" || umount -l "$MNT" || true; fi
 	rmdir "$MNT" 2>/dev/null || true
 	# Deleting the namespace deletes the TAP device inside it.
 	ip netns del "$NETNS" 2>/dev/null || true
@@ -169,21 +178,58 @@ ns_sysctl() {
 		die "could not set $* in network namespace $NETNS"
 }
 
-# The egress rules are present: the table, and the chain that confines the
-# proxy account. Guests do not depend on them (their packets never reach the
-# host's network namespace); egress slots do.
-rules_loaded() { nft list chain inet sdbx proxy_out >/dev/null 2>&1; }
+# The egress rules are present and complete: both chains, each ending with
+# its marked rule (an "nft flush chain" leaves the chain but not the rule).
+# Guests do not depend on them (their packets never reach the host's network
+# namespace); egress slots do.
+rules_loaded() {
+	nft list chain inet sdbx output 2>/dev/null | grep -q '"sdbx: output"' &&
+		nft list chain inet sdbx proxy_out 2>/dev/null | grep -q '"sdbx: proxy_out"'
+}
 
 # The slot's namespace and TAP device exist.
 slot_running() {
 	ip -n "$NETNS" link show "$TAP" >/dev/null 2>&1 || die "slot $SLOT is not running"
 }
 
-# Run a command inside this slot's network namespace: the only place from
-# which the guest can be reached.
-in_slot_netns() {
+# Run a guest-facing client (ssh, scp) inside this slot's network namespace,
+# the only place from which the guest can be reached, as the unprivileged
+# account $OPS_USER, with no capability and no way to regain one. A client
+# exploited by the hostile server gets that account, not root.
+as_ops() {
 	slot_running
-	ip netns exec "$NETNS" "$@"
+	ip netns exec "$NETNS" setpriv --reuid="$OPS_USER" --regid="$OPS_USER" --clear-groups \
+		--no-new-privs --inh-caps=-all --bounding-set=-all -- "$@"
+}
+
+# A directory root writes into on the operator's behalf. Nobody but root and
+# the operator (the user who ran sudo) may be able to change it or any of its
+# parents; otherwise someone else could swap a path under root's feet.
+# Sticky world-writable parents (/tmp) are accepted, as OpenSSH does.
+safe_dest_dir() {
+	local d target owner mode
+	target=$(realpath -e -- "$1" 2>/dev/null) || die "$1 does not exist"
+	[[ -d $target ]] || die "$1 is not a directory"
+	d=$target
+	while :; do
+		owner=$(stat -c %u -- "$d")
+		mode=8#$(stat -c %a -- "$d")
+		[[ $owner == 0 || $owner == "${SUDO_UID:-0}" ]] ||
+			die "$d belongs to uid $owner: copy into a directory of yours or root's"
+		if (( (mode & 8#022) != 0 )); then
+			if [[ $d == "$target" ]] || (( (mode & 8#1000) == 0 )); then
+				die "$d is writable by group or others: someone else could redirect the copy"
+			fi
+		fi
+		[[ $d == / ]] && break
+		d=$(dirname -- "$d")
+	done
+}
+
+# Per-transfer working directory, under $TRANSFER (root:$OPS_USER 0750).
+transfer_dir() {
+	install -d -m 0750 -o root -g "$OPS_USER" "$TRANSFER"
+	mktemp -d "$TRANSFER/$1.XXXXXX"
 }
 
 # Build everything one instance needs: disk copy, keys, TAP, VM config.
@@ -197,8 +243,9 @@ prepare() {
 	[[ -s $IMAGES/vmlinux ]] || die "no guest kernel; run sdbx-host-setup.sh"
 	[[ -s $IMAGES/rootfs.ext4 ]] || die "no golden image; run sdbx-build-image.sh"
 	[[ -s $KEYS/ops_ed25519.pub ]] || die "no operations key; run sdbx-host-setup.sh"
-	vmm_uid=$(id -u "$VMM_USER" 2>/dev/null) ||
+	vmm_uid=$(vmm_uid) ||
 		die "account $VMM_USER is missing; re-run sdbx-host-setup.sh (one VMM account per slot)"
+	(( vmm_uid != 0 )) || die "account $VMM_USER has uid 0"
 	# Fail closed: never open egress without the rules that confine the proxy.
 	if [[ $egress == yes ]] && ! rules_loaded; then
 		die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
@@ -227,6 +274,16 @@ prepare() {
 	# account only afterwards, and is never mounted on the host once it has run.
 	trusted_file /etc/sdbx/authorized_keys
 	mount -o loop,nosuid,nodev,noexec "$ROOT/rootfs.ext4" "$MNT"
+	# Root writes into the image below. A symbolic link in the image would
+	# resolve on the host, so a tampered image could redirect those writes
+	# onto host files: refuse any on the paths written.
+	local p
+	for p in root root/.ssh root/.ssh/authorized_keys etc etc/environment; do
+		if [[ -L $MNT/$p ]]; then
+			umount "$MNT"
+			die "the golden image has a symbolic link at /$p; rebuild it with sdbx-build-image.sh"
+		fi
+	done
 	install -d -m 0700 "$MNT/root/.ssh"
 	cat "$KEYS/ops_ed25519.pub" /etc/sdbx/authorized_keys >"$MNT/root/.ssh/authorized_keys"
 	chmod 0600 "$MNT/root/.ssh/authorized_keys"
@@ -301,7 +358,7 @@ prepare() {
 launch() {
 	need_root
 	slot_vars "${1:-}"
-	local mode=${2:-supervise} cg args vmm pid fsize egress=no
+	local mode=${2:-supervise} cg args vmm fsize egress=no
 	if [[ -e $EGRESS_FLAG && $mode != foreground ]]; then egress=yes; fi
 	# No file written by the VMM may grow beyond the size of the guest disk.
 	# This bounds the VMM log, which a guest can make grow, to that size.
@@ -327,11 +384,11 @@ launch() {
 		exec "$JAILER" "${args[@]}" -- "${vmm[@]}"
 	fi
 
-	# With --new-pid-ns the jailer forks the VMM, records its PID and exits.
+	# With --new-pid-ns the jailer forks the VMM and exits.
 	"$JAILER" "${args[@]}" --new-pid-ns -- "${vmm[@]}" </dev/null ||
 		die "the jailer failed to start the VMM for $ID"
-	pid=$(vmm_pid) || die "the VMM for $ID exited at startup (its log follows)"
-	while [[ $(vmm_pid) == "$pid" ]]; do
+	vmm_alive || die "the VMM for $ID exited at startup (its log follows)"
+	while vmm_alive; do
 		# Fail closed: if the rules that confine the egress proxy disappear
 		# while an egress guest runs (for example "nft flush ruleset"), stop
 		# the sandbox. Exiting with an error makes systemd kill the VMM and
@@ -347,25 +404,27 @@ launch() {
 cleanup() {
 	need_root
 	slot_vars "${1:-}"
-	local pid log=$ROOT/firecracker.log
+	local log=$ROOT/firecracker.log fd
 	# Nothing in the jail is read while a VMM could still be changing it.
-	if pid=$(vmm_pid); then
-		kill -KILL "$pid" 2>/dev/null || true
-		for _ in {1..50}; do [[ -d /proc/$pid ]] || break; sleep 0.1; done
-	fi
+	vmm_kill
 	# Keep the VMM log of the last run of each slot: the jail is about to go.
-	# The jail was writable by the VMM, so the log is untrusted: it is read
-	# only if it is a regular file with a single link (never through a
-	# symlink that could point at a root-only file), capped in size, and
-	# stripped of control characters before it reaches the journal.
-	if [[ -f $log && ! -L $log && $(stat -c %h "$log") == 1 && -s $log ]]; then
-		install -d -m 0750 -o root -g adm /var/log/sdbx
-		head -c 1048576 "$log" | tr -cd '\11\12\40-\176' >"/var/log/sdbx/$ID.log.new"
-		chown root:adm "/var/log/sdbx/$ID.log.new"
-		chmod 0640 "/var/log/sdbx/$ID.log.new"
-		mv -f "/var/log/sdbx/$ID.log.new" "/var/log/sdbx/$ID.log"
-		echo "VMM log for $ID (kept in /var/log/sdbx/$ID.log):"
-		tail -n 40 "/var/log/sdbx/$ID.log"
+	# The jail was writable by the VMM, so the log is untrusted. It is opened
+	# first and judged by what was opened: a regular file with a single link,
+	# reached at its own path (a symlink to a root-only file resolves
+	# elsewhere and is refused). Then it is capped in size and stripped of
+	# control characters before it reaches the journal.
+	if [[ -f $log && ! -L $log ]] && exec {fd}<"$log"; then
+		if [[ $(readlink "/proc/self/fd/$fd") == "$log" && -f /proc/self/fd/$fd &&
+			$(stat -L -c %h "/proc/self/fd/$fd") == 1 && -s /proc/self/fd/$fd ]]; then
+			install -d -m 0750 -o root -g adm /var/log/sdbx
+			head -c 1048576 <&"$fd" | tr -cd '\11\12\40-\176' >"/var/log/sdbx/$ID.log.new"
+			chown root:adm "/var/log/sdbx/$ID.log.new"
+			chmod 0640 "/var/log/sdbx/$ID.log.new"
+			mv -f "/var/log/sdbx/$ID.log.new" "/var/log/sdbx/$ID.log"
+			echo "VMM log for $ID (kept in /var/log/sdbx/$ID.log):"
+			tail -n 40 "/var/log/sdbx/$ID.log"
+		fi
+		exec {fd}<&-
 	fi
 	remove_instance
 	rm -f "$EGRESS_FLAG"
@@ -408,7 +467,7 @@ egress_prepare() {
 	[[ ${EGRESS_PROXY:-no} == yes ]] || die "egress is disabled: set EGRESS_PROXY=\"yes\" in $CONF and re-run sdbx-host-setup.sh"
 	[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
 	id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
-	rules_loaded || die "nftables table 'inet sdbx' is not loaded"
+	rules_loaded || die "nftables table 'inet sdbx' is not loaded or incomplete"
 	slot_running
 
 	install -d -m 0755 -o root -g root "$EGRESS_RUN"
@@ -416,7 +475,7 @@ egress_prepare() {
 	mv -f "$EGRESS_RUN/slot-$SLOT.filter.new" "$EGRESS_RUN/slot-$SLOT.filter"
 	printf '%s\n' \
 		"# Generated by sdbx for slot $SLOT. Do not edit: see $ALLOWLIST." \
-		"Port $EGRESS_PORT" \
+		"Port $EGRESS_PROXY_PORT" \
 		"Listen $EGRESS_LISTEN" \
 		"Allow 127.0.0.1" \
 		"ConnectPort 443" \
@@ -521,7 +580,9 @@ guest_ssh() {
 	shift
 	ssh_opts
 	slot_running
-	exec ip netns exec "$NETNS" ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
+	exec ip netns exec "$NETNS" setpriv --reuid="$OPS_USER" --regid="$OPS_USER" --clear-groups \
+		--no-new-privs --inh-caps=-all --bounding-set=-all -- \
+		ssh "${SSH_OPTS[@]}" "root@$GUEST_IP" "$@"
 }
 
 put() {
@@ -529,46 +590,63 @@ put() {
 	slot_vars "${1:-}"
 	shift
 	(( $# >= 1 )) || die "usage: sdbx put <slot> <file>..."
-	local f files=()
+	local f name stage
+	slot_running
+	# The client runs as $OPS_USER, which cannot read the operator's files:
+	# root copies them (regular files only) into a transfer directory first.
+	stage=$(transfer_dir put)
+	# Expanded now: $stage is local and gone by the time the trap runs.
+	# shellcheck disable=SC2064
+	trap "rm -rf --one-file-system -- $(printf %q "$stage")" EXIT
 	for f in "$@"; do
-		[[ -e $f ]] || die "$f does not exist"
-		# scp reads "name:with:colons" as a remote host. Make every source
-		# an explicit local path.
-		[[ $f == /* ]] || f="./$f"
-		files+=("$f")
+		[[ -f $f ]] || die "$f is not a regular file"
+		name=${f##*/}
+		[[ ! -e $stage/$name ]] || die "two files are named $name"
+		cp --no-preserve=all -- "$f" "$stage/$name"
 	done
+	chgrp -R "$OPS_USER" "$stage"
+	chmod 0750 "$stage"
+	chmod 0640 "$stage"/*
 	ssh_opts
-	in_slot_netns scp "${SSH_OPTS[@]}" -- "${files[@]}" "root@$GUEST_IP:/root/samples/"
+	# scp reads "name:with:colons" as a remote host; these are absolute paths.
+	as_ops scp "${SSH_OPTS[@]}" -- "$stage"/* "root@$GUEST_IP:/root/samples/"
 }
 
 get() {
 	need_root
 	slot_vars "${1:-}"
 	(( $# == 3 )) || die "usage: sdbx get <slot> <guest-path> <host-dir>"
-	[[ -d $3 && ! -L $3 ]] || die "$3 is not a directory"
 	local stage entry dest
+	safe_dest_dir "$3"
 	slot_running
 	ssh_opts
 	umask 077
-	# The guest decides the names, types and modes of what it sends. Receive
-	# into an empty staging directory, keep regular files and directories
-	# only, remove every execute, setuid and setgid bit, and never overwrite
-	# something that already exists on the host.
-	stage=$(mktemp -d "$3/.sdbx-get.XXXXXX")
-	if ! in_slot_netns scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
-		rm -rf --one-file-system "$stage"
+	# The guest decides the names, types and modes of what it sends. The
+	# client, as $OPS_USER, receives into an empty transfer directory. Root
+	# then takes the tree away from that account before looking at it (no
+	# process of $OPS_USER can change it afterwards), keeps regular files and
+	# directories only, removes every execute, setuid and setgid bit, and
+	# never overwrites something that already exists on the host.
+	stage=$(transfer_dir get)
+	# Expanded now: $stage is local and gone by the time the trap runs.
+	# shellcheck disable=SC2064
+	trap "rm -rf --one-file-system -- $(printf %q "$stage")" EXIT
+	chown "$OPS_USER:$OPS_USER" "$stage"
+	if ! as_ops scp "${SSH_OPTS[@]}" -r -- "root@$GUEST_IP:$2" "$stage/"; then
 		die "copy from slot $SLOT failed"
 	fi
+	chown -R -P root:root "$stage"
+	chmod 0700 "$stage"
+	[[ -z $(find "$stage" ! -user root -print -quit) ]] ||
+		die "files in $stage changed owner while root was taking them over"
 	find "$stage" -mindepth 1 ! -type f ! -type d -delete
 	find "$stage" -type d -exec chmod 0700 {} +
 	find "$stage" -type f -exec chmod 0600 {} +
 	while IFS= read -r -d '' entry; do
 		dest="$3/${entry##*/}"
-		[[ ! -e $dest && ! -L $dest ]] ||
-			die "$dest already exists; the copy was left in $stage"
-		mv -- "$entry" "$dest"
+		[[ ! -e $dest && ! -L $dest ]] || die "$dest already exists"
+		mv -n -T -- "$entry" "$dest"
 	done < <(find "$stage" -mindepth 1 -maxdepth 1 -print0)
-	rmdir "$stage"
 	info "copied to $3 - treat it as hostile: do not open or run it on this host"
 }
 
