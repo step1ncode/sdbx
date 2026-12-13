@@ -48,7 +48,12 @@ info "installing host packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y --no-install-recommends \
-	ca-certificates curl jq nftables iproute2 e2fsprogs debootstrap openssh-client tcpdump
+	ca-certificates curl jq nftables iproute2 procps e2fsprogs debootstrap openssh-client tcpdump
+
+# Each VMM runs in its own network namespace, wired to the host by a veth pair
+# and a tc redirect. Fail here rather than at the first "sdbx up".
+modprobe -a veth sch_ingress cls_matchall act_mirred ||
+	die "kernel modules veth, sch_ingress, cls_matchall and act_mirred are required"
 
 # Optional filtering proxy for "sdbx up --egress". The package starts its own
 # service with its own configuration: if this script is what installed it,
@@ -63,12 +68,25 @@ if [[ $EGRESS_PROXY == yes ]]; then
 	fi
 fi
 
-# --- unprivileged account for the VMM ------------------------------------------
-# No login shell, no home, and deliberately NOT in the kvm group: the jailer
-# creates a private /dev/kvm node inside each jail for this account.
-if ! id -u "$SDBX_USER" >/dev/null 2>&1; then
-	adduser --system --group --no-create-home --home /nonexistent \
-		--shell /usr/sbin/nologin "$SDBX_USER"
+# --- unprivileged accounts for the VMMs ----------------------------------------
+# One account and one group per slot, "<SDBX_USER>-vm<slot>", so that no two
+# VMMs share a uid or a gid: a compromised VMM cannot signal or trace another,
+# open its TAP device or touch its files. No login shell, no home, and
+# deliberately NOT in the kvm group: the jailer creates a private /dev/kvm
+# node inside each jail for the account of that slot.
+[[ $SDBX_USER =~ ^[a-z_][a-z0-9_-]*$ && ${#SDBX_USER} -le 26 ]] ||
+	die "SDBX_USER is not a valid account name prefix (at most 26 characters)"
+[[ $MAX_SLOTS =~ ^[0-9]+$ ]] || die "MAX_SLOTS must be a number"
+for ((n = 0; n < MAX_SLOTS && n < 64; n++)); do
+	if ! id -u "$SDBX_USER-vm$n" >/dev/null 2>&1; then
+		adduser --quiet --system --group --no-create-home --home /nonexistent \
+			--shell /usr/sbin/nologin "$SDBX_USER-vm$n"
+	fi
+done
+# Versions before 0.5.0 ran every VMM as the single account "$SDBX_USER".
+if id -u "$SDBX_USER" >/dev/null 2>&1; then
+	warn "account $SDBX_USER is no longer used; once no slot started by an older sdbx runs:"
+	warn "  sudo deluser --system $SDBX_USER"
 fi
 # Account of the egress proxy. It is created even when EGRESS_PROXY is "no":
 # the nftables rules name it, so that it can never send anything it should not.
