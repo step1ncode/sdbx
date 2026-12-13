@@ -105,7 +105,7 @@ EOF
 
 # The kernel configures eth0 from the "ip=" boot argument and publishes the
 # resolver it was given in /proc/net/pnp. Both point at the host side of the
-# TAP, which answers nothing: lookups are captured there, never resolved.
+# guest link, which answers nothing: lookups are captured there, never resolved.
 ln -sf /proc/net/pnp "$root/etc/resolv.conf"
 
 # SSH: keys only. authorized_keys is injected per instance by "sdbx _prepare".

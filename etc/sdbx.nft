@@ -1,11 +1,16 @@
 #!/usr/sbin/nft -f
-# /etc/sdbx/sdbx.nft - host-side isolation for every sdbx TAP device.
+# /etc/sdbx/sdbx.nft - host-side isolation for every sdbx guest link.
+#
+# Each VMM runs in its own network namespace with its TAP device. The guest's
+# frames reach the host through a veth pair; its host end, sdbx-veth<n>, is
+# the only place where a guest's packets meet the host's IP stack, and is the
+# interface these rules judge.
 #
 # Policy
 #   host  -> guest   tcp/22 only.
 #   guest -> host    replies of that SSH session only. On slots started with
 #                    "sdbx up --egress", also tcp/3128 to the filtering proxy
-#                    on the host side of that slot's TAP.
+#                    on the host side of that slot's link.
 #   guest -> beyond  never routed.
 #   proxy -> world   tcp/443 to public IPv4 addresses, plus DNS. Nothing else.
 #
@@ -21,7 +26,7 @@ table inet sdbx
 delete table inet sdbx
 
 table inet sdbx {
-	# Slots with allowlisted egress: TAP device and the host address its proxy
+	# Slots with allowlisted egress: host link and the host address its proxy
 	# listens on. Filled by "sdbx up --egress", emptied by "sdbx down" and by
 	# every reload of this file (which therefore closes egress: fail closed).
 	set egress {
@@ -42,18 +47,18 @@ table inet sdbx {
 
 	chain guest_in {
 		type filter hook prerouting priority mangle; policy accept;
-		iifname "sdbx-tap*" jump from_guest
+		iifname "sdbx-veth*" jump from_guest
 	}
 
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
-		iifname "sdbx-tap*" jump from_guest
+		iifname "sdbx-veth*" jump from_guest
 	}
 
 	chain from_guest {
 		# Anti-spoofing. A packet is considered only if it is IPv4, its source
-		# is routed back through the TAP it came from (the guest's own
-		# address) and its destination is the host address of that same TAP.
+		# is routed back through the link it came from (the guest's own
+		# address) and its destination is the host address of that same link.
 		# Without this, a guest could forge packets that match a connection
 		# the host has with someone else (a DNS answer, a TCP reset) and have
 		# them accepted as "established".
@@ -65,7 +70,7 @@ table inet sdbx {
 	chain from_guest_valid {
 		# Replies of an SSH session opened by the host.
 		tcp sport 22 ct state established accept
-		# Egress slots only: the filtering proxy on this TAP's host address.
+		# Egress slots only: the filtering proxy on this link's host address.
 		# New connections are rate-limited, so that a guest cannot fill the
 		# host's connection-tracking table; the excess is logged and dropped.
 		iifname . ip daddr @egress tcp dport 3128 ct state established accept
@@ -74,13 +79,13 @@ table inet sdbx {
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname "sdbx-tap*" counter drop
-		oifname "sdbx-tap*" counter drop
+		iifname "sdbx-veth*" counter drop
+		oifname "sdbx-veth*" counter drop
 	}
 
 	chain output {
 		type filter hook output priority filter - 10; policy accept;
-		oifname "sdbx-tap*" jump to_guest
+		oifname "sdbx-veth*" jump to_guest
 		meta skuid "sdbx-egress" jump proxy_out
 	}
 

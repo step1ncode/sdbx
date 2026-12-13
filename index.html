@@ -192,10 +192,10 @@ footer p{margin:0;max-width:none}
     </div>
 
     <div>
-      <div class="layers" role="img" aria-label="Containment layers, outermost first: the Ubuntu host; nftables rules on the TAP device; the jail; KVM and the Firecracker VMM; the untrusted guest running the sample. A connection attempt from the guest is dropped at the nftables layer.">
+      <div class="layers" role="img" aria-label="Containment layers, outermost first: the Ubuntu host; nftables rules on the host end of the guest link; the jail; KVM and the Firecracker VMM; the untrusted guest running the sample. A connection attempt from the guest is dropped at the nftables layer.">
         <div class="layer l-host"><div class="tag"><b>Host</b> <span>Ubuntu 26.04, the trusted computing base</span></div>
-          <div class="layer l-net"><div class="tag"><b>nftables on the TAP device</b> <span>tcp/22 in, nothing out</span></div>
-            <div class="layer l-jail"><div class="tag"><b>Jail</b> <span>chroot, PID namespace, seccomp, uid sdbx</span></div>
+          <div class="layer l-net"><div class="tag"><b>nftables on the guest link</b> <span>tcp/22 in, nothing out</span></div>
+            <div class="layer l-jail"><div class="tag"><b>Jail</b> <span>chroot, PID and network namespaces, seccomp, one uid per VMM</span></div>
               <div class="layer l-vmm"><div class="tag"><b>KVM + Firecracker</b> <span>virtio block, net, rng</span></div>
                 <div class="layer l-guest">
                   <strong>Guest, untrusted</strong>
@@ -235,9 +235,9 @@ footer p{margin:0;max-width:none}
       <thead><tr><th scope="col">Boundary</th><th scope="col">Enforced by</th><th scope="col">What it stops</th></tr></thead>
       <tbody>
         <tr><th scope="row">Guest to VMM</th><td data-h="Enforced by">KVM and Firecracker's minimal device model: virtio block, net and rng</td><td data-h="Stops">Guest code touching host memory or devices</td></tr>
-        <tr><th scope="row">VMM to host</th><td data-h="Enforced by">The jailer: chroot and <code>pivot_root</code>, PID namespace, unprivileged uid, seccomp filters, no API socket</td><td data-h="Stops">A VMM escape acting as root or seeing the host filesystem</td></tr>
+        <tr><th scope="row">VMM to host</th><td data-h="Enforced by">The jailer: chroot and <code>pivot_root</code>, PID namespace, a network namespace of its own, a distinct unprivileged uid and gid per VMM, seccomp filters, no API socket</td><td data-h="Stops">A VMM escape acting as root, seeing the host filesystem or network, or reaching another VMM</td></tr>
         <tr><th scope="row">Resources</th><td data-h="Enforced by">systemd cgroup v2 limits (<code>MemoryMax</code>, <code>CPUQuota</code>, <code>TasksMax</code>) and virtio rate limiters</td><td data-h="Stops">A sample starving the host of memory, CPU, disk or network</td></tr>
-        <tr><th scope="row">Network</th><td data-h="Enforced by">nftables table <code>inet sdbx</code> on the TAP devices, with source-address validation</td><td data-h="Stops">Any guest-initiated connection, to the host or through it, and forged packets aimed at the host's other connections</td></tr>
+        <tr><th scope="row">Network</th><td data-h="Enforced by">nftables table <code>inet sdbx</code> on the host end of each guest link, with source-address validation</td><td data-h="Stops">Any guest-initiated connection, to the host or through it, and forged packets aimed at the host's other connections</td></tr>
         <tr><th scope="row">Persistence</th><td data-h="Enforced by">Read-only golden image, throwaway copy per start</td><td data-h="Stops">Anything surviving from one analysis to the next</td></tr>
       </tbody>
     </table>
@@ -258,7 +258,7 @@ footer p{margin:0;max-width:none}
 <span class="a">$</span> sudo sdbx pcap 0 case-42.pcap  <span class="c"># capture what it tries to reach</span>
 <span class="a">$</span> sudo sdbx ssh 0                <span class="c"># root shell in the guest</span>
 <span class="a">$</span> sudo sdbx get 0 /root/samples/report.json ./case-42/
-<span class="a">$</span> sudo sdbx down 0               <span class="c"># VM, disk and TAP are destroyed</span></pre>
+<span class="a">$</span> sudo sdbx down 0               <span class="c"># VM, disk and network are destroyed</span></pre>
         <figcaption>Up to eight sandboxes run side by side, each on its own point-to-point subnet. Files fetched from a guest lose their execute and setuid bits on the way.</figcaption>
       </figure>
       <figure>
@@ -316,9 +316,9 @@ api.anthropic.com
 
 <span class="a">$</span> sudo sdbx up 3 --egress        <span class="c"># this slot only</span>
 <span class="a">$</span> sudo sdbx status
-SLOT  STATE      GUEST            TAP         EGRESS
-0     active     172.16.42.2      sdbx-tap0   none
-3     active     172.16.42.14     sdbx-tap3   allowlist
+SLOT  STATE      GUEST            LINK        EGRESS
+0     active     172.16.42.2      sdbx-veth0  none
+3     active     172.16.42.14     sdbx-veth3  allowlist
 <span class="a">$</span> sudo journalctl -u sdbx-egress@3 -f   <span class="c"># every request, allowed or refused</span></pre>
       </figure>
     </div>
@@ -363,7 +363,7 @@ SLOT  STATE      GUEST            TAP         EGRESS
       <li><h3>A shared host is a weaker host</h3><p>The sandbox shares CPU caches and a kernel with everything else on the machine. Use a dedicated host, disable SMT and KSM, and keep microcode current.</p></li>
       <li><h3>Egress trusts the requested name</h3><p>The proxy does not compare the name it allowed with the TLS server name inside the tunnel. On a CDN, an allowed name can be a door to its neighbours. List dedicated API hosts.</p></li>
       <li><h3>The host's SSH client faces the guest</h3><p>It runs as root against a server the guest controls. Its features are switched off and one host key is pinned, but it is still a parser fed hostile input.</p></li>
-      <li><h3>One account for all VMMs</h3><p>Upstream recommends a distinct uid per microVM. With several concurrent sandboxes, derive the uid from the slot number.</p></li>
+      <li><h3>Guest traffic still reaches the host's network stack</h3><p>Each VMM is in its own network namespace, but its guest's packets arrive in the host's, where the nftables table is what drops them. Terminating them in the namespace would need relays for SSH and egress.</p></li>
     </ul>
   </div>
 </section>
@@ -375,7 +375,7 @@ SLOT  STATE      GUEST            TAP         EGRESS
       <p>You need Ubuntu 26.04 on x86_64 with <code>/dev/kvm</code>, and outbound HTTPS at build time only. Both scripts can be re-run safely.</p>
     </div>
     <ol class="steps">
-      <li><div><h3>Prepare the host</h3><p>Installs the verified Firecracker and jailer, the guest kernel, the nftables rules and the systemd units, under an unprivileged account.</p></div>
+      <li><div><h3>Prepare the host</h3><p>Installs the verified Firecracker and jailer, the guest kernel, the nftables rules and the systemd units, with one unprivileged account per VMM.</p></div>
 <pre>git clone https://github.com/step1ncode/sdbx.git &amp;&amp; cd sdbx
 sudo ./scripts/sdbx-host-setup.sh</pre></li>
       <li><div><h3>Say who may log in</h3><p>One SSH public key per line. Guests accept keys only; root has no password.</p></div>

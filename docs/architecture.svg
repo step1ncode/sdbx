@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 600" width="1040" height="600" role="img" aria-labelledby="t d" font-family="Helvetica, Arial, sans-serif" font-size="12">
   <title id="t">sdbx architecture</title>
-  <desc id="d">An analyst reaches the Ubuntu host over SSH. The host starts one jailed Firecracker microVM per analysis from read-only golden images. The guest is reachable only on TCP port 22 from the host through a TAP device; nftables drops, logs and captures everything the guest sends. Optionally, one slot may reach an allowlist of HTTPS hosts through a filtering proxy on the host.</desc>
+  <desc id="d">An analyst reaches the Ubuntu host over SSH. The host starts one jailed Firecracker microVM per analysis from read-only golden images. The guest is reachable only on TCP port 22 from the host through a veth link into the VMM's own network namespace; nftables drops, logs and captures everything the guest sends. Optionally, one slot may reach an allowlist of HTTPS hosts through a filtering proxy on the host.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#334155"/>
@@ -36,7 +36,7 @@
 
   <!-- enforcement point -->
   <rect x="540" y="95" width="130" height="195" rx="6" fill="#fef3c7" stroke="#b45309"/>
-  <text x="605" y="118" text-anchor="middle" font-weight="bold">TAP sdbx-tapN</text>
+  <text x="605" y="118" text-anchor="middle" font-weight="bold">link sdbx-vethN</text>
   <text x="605" y="136" text-anchor="middle" fill="#78350f">nftables inet sdbx</text>
   <text x="605" y="165" text-anchor="middle">host to guest:</text>
   <text x="605" y="180" text-anchor="middle" font-weight="bold">tcp/22 only</text>
@@ -49,8 +49,8 @@
   <!-- jail -->
   <rect x="700" y="95" width="300" height="335" rx="6" fill="#eef2ff" stroke="#1e40af" stroke-dasharray="6 4"/>
   <text x="712" y="115" font-weight="bold">Jail (one per instance)</text>
-  <text x="712" y="132" font-size="11" fill="#334155">chroot + pivot_root, PID namespace,</text>
-  <text x="712" y="147" font-size="11" fill="#334155">uid sdbx, seccomp, no API socket</text>
+  <text x="712" y="132" font-size="11" fill="#334155">chroot + pivot_root, PID and net namespaces,</text>
+  <text x="712" y="147" font-size="11" fill="#334155">uid sdbx-vmN, seccomp, no API socket</text>
 
   <rect x="715" y="160" width="270" height="255" rx="6" fill="#ffffff" stroke="#1e40af"/>
   <text x="727" y="180" font-weight="bold">Firecracker VMM v1.18.0</text>

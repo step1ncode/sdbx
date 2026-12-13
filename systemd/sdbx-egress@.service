@@ -2,14 +2,14 @@
 Description=Allowlisted egress proxy for sdbx sandbox, slot %i
 Documentation=man:tinyproxy.conf(5)
 # Lives and dies with its sandbox: started by "sdbx up <slot> --egress" once
-# the TAP device exists, stopped as soon as sdbx@%i.service stops.
+# the slot's host link exists, stopped as soon as sdbx@%i.service stops.
 BindsTo=sdbx@%i.service
 After=sdbx@%i.service
 
 [Service]
 Type=exec
 # As root ("+"): check /etc/sdbx/egress.allow, write this slot's proxy
-# configuration, then let this slot's TAP reach the proxy port.
+# configuration, then let this slot's host link reach the proxy port.
 ExecStartPre=+/usr/local/sbin/sdbx _egress_prepare %i
 ExecStart=/usr/bin/tinyproxy -d -c /run/sdbx-egress/slot-%i.conf
 # Runs on stop and on failure: the slot is closed again every time.
