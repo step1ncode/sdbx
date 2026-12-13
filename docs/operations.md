@@ -36,6 +36,13 @@ its unit gave it a PID namespace of its own, in which it ignored the socket
 systemd passed it. `ssh` and `scp` now run through `systemd-run`, in a
 transient service per transfer (`sdbx-client-<slot>-<pid>.service`).
 
+From 0.6.1 to 0.6.2: re-run the setup script. The egress proxy of 0.6.1
+used the host's `/etc/resolv.conf`; on a host where it names a server other
+than `127.0.0.53` (a static `nameserver 1.1.1.1`, a DHCP resolver), every
+lookup was refused by `sdbx.nft` and egress failed. The proxy now has its own
+`resolv.conf`, `/etc/sdbx/egress-resolv.conf`, installed by the setup script;
+the AppArmor local rule gains one line for it.
+
 ## Remote access (removed in 0.6.0)
 
 Guests are reachable only from inside their slot's network namespace, so
@@ -73,7 +80,7 @@ the host's network at all.
 | Start refused: `MemoryMax` too low | Raise `MemoryMax` in `sdbx@.service` (or with `systemctl edit sdbx@.service`) to at least `MEM_MIB` + 256 MiB. |
 | VM runs, SSH does not answer | `sudo ip -n sdbx-0 addr show sdbx-tap0` (expect `172.16.42.1/30`, state `UP` once the VMM runs), then `sudo sdbx console 0`. SSH to a guest works only from inside its namespace: use `sudo sdbx ssh 0`, not `ssh 172.16.42.2`. |
 | `sdbx get` refuses the destination | It, or a parent, belongs to someone other than you or root, or is writable by others. Copy into a directory of your own with mode `0700`, then move the files as you need. |
-| Egress: names do not resolve | The proxy may use only the systemd-resolved stub, `127.0.0.53`. Check `resolvectl status`; on a host without systemd-resolved, adapt the DNS rule of `proxy_out` in `sdbx.nft`. |
+| Egress: names do not resolve (`Temporary failure in name resolution` in the proxy's journal) | The proxy resolves through systemd-resolved's stub only, with its own `resolv.conf`. Check `systemctl is-active systemd-resolved`, `ss -lnu 'sport = :53'` (expect `127.0.0.53`) and `resolvectl query <name>`. 0.6.1 used the host's `/etc/resolv.conf`, and failed when it named another server. |
 | Egress: tinyproxy cannot open its configuration | AppArmor denies it: `journalctl -k -g 'apparmor="DENIED"' -g tinyproxy`. Re-run the setup script, which adds the sdbx paths to `/etc/apparmor.d/local/tinyproxy` and reloads the profile. |
 | Start refused: account `sdbx-vm<n>` is missing | The slot number is above what the setup script created accounts for. Re-run `sudo ./scripts/sdbx-host-setup.sh` after changing `MAX_SLOTS`. |
 | `sdbx up --egress` refuses to start | The message says why: `EGRESS_PROXY` is not `"yes"`, `/etc/sdbx/egress.allow` lists no host, has an entry that is not a host name, or is writable by someone other than root. |

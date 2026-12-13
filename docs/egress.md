@@ -36,7 +36,7 @@ guest ──TCP──> 172.16.42.(4n+1):3128            socket held by systemd i
                tinyproxy (sdbx-egress@n)        host netns, uid sdbx-egress; CONNECT :443 to listed names
                  │
                  ▼
-               public IPv4, tcp/443             DNS via 127.0.0.53 only
+               public IPv4, tcp/443             DNS via systemd-resolved's stub, 127.0.0.53, only
 ```
 
 Only the byte stream crosses into the host's network namespace; no guest
@@ -50,6 +50,7 @@ packet does.
 | Who reaches the proxy | nftables rejects any connection to `127.42.0.0/16:842` not from uid `sdbx-egress`; root is refused too. |
 | Where the proxy goes (nftables) | uid `sdbx-egress` may reach the proxies on loopback, `127.0.0.53:53`, and tcp/443 on public IPv4. Non-public destinations are rejected before ports are considered, and logged (`sdbx egress reject:`): a listed name resolving to an internal or metadata address goes nowhere. IPv6 is rejected. |
 | Where the proxy goes (unit) | Independent of nftables: `IPAddressDeny=` (cgroup BPF) drops private, loopback, link-local, multicast, reserved and all IPv6 destinations, except `127.0.0.1` (the relay) and `127.0.0.53`. Another slot's proxy is unreachable. `RestrictAddressFamilies=AF_INET`: no Unix socket, so no D-Bus, systemd or abstract socket, which nftables cannot see. |
+| DNS | The proxy resolves through systemd-resolved's stub only. Its unit binds `/etc/sdbx/egress-resolv.conf` (`nameserver 127.0.0.53`, installed by the setup script) on `/etc/resolv.conf`, so a host whose own `resolv.conf` names a public or LAN resolver works too; resolved does the upstream query under its own account. `sdbx up --egress` refuses if nothing listens on `127.0.0.53:53`. |
 | Process confinement | Read-only host, private `/tmp`, `@system-service` seccomp filter, own PID namespace (proxy), private `/proc` view and IPC, `CAP_NET_BIND_SERVICE` only. AppArmor (Ubuntu's `tinyproxy` profile) with a local rule for the two per-slot files. |
 | Relay | IPv4 sockets only; `IPAddressDeny=any`, `IPAddressAllow=127.42.0.0/16`. No PID namespace of its own: systemd passes the socket with `LISTEN_PID` set to the host PID, which a process that is PID 1 in its own namespace does not match, so it would ignore the socket (the 0.6.0 bug; guarded by `tests/check.sh`). |
 | Fail closed | An egress slot does not start without the nftables table; the proxy stops with `sdbx-firewall.service`; a running egress slot is stopped within a second if the table, or the marked last rule of either chain, disappears. |
@@ -96,8 +97,8 @@ table inet sdbx {
 `reject` is final across netfilter tables, so these rules hold whatever ufw
 or Docker add. If your firewall configuration flushes the ruleset, include
 `/etc/sdbx/sdbx.nft` from it; otherwise egress slots stop (other slots are
-unaffected). A host that does not resolve through systemd-resolved needs the
-DNS rule adapted.
+unaffected). systemd-resolved must run with its stub listener on (the Ubuntu
+default), even if `/etc/resolv.conf` does not point at it.
 
 ## What it does not do
 

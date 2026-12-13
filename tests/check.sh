@@ -93,8 +93,9 @@ fi
 if [[ -f /etc/apparmor.d/tinyproxy ]] && command -v apparmor_parser >/dev/null; then
 	aa=$(mktemp -d)
 	cp -r /etc/apparmor.d/. "$aa/" 2>/dev/null
-	sed -n "s/^[[:space:]]*'\(\/run\/sdbx-egress\/[^']*\)' \\\\$/\1/p" scripts/sdbx-host-setup.sh >>"$aa/local/tinyproxy"
+	sed -n "s/^[[:space:]]*'\(\/\(run\/sdbx-egress\|etc\/sdbx\)\/[^']*\)' \\\\$/\1/p" scripts/sdbx-host-setup.sh >>"$aa/local/tinyproxy"
 	if grep -q '/run/sdbx-egress/slot-\*.conf r,' "$aa/local/tinyproxy" &&
+		grep -q '/etc/sdbx/egress-resolv.conf r,' "$aa/local/tinyproxy" &&
 		apparmor_parser -Q -K --base "$aa" -I "$aa" "$aa/tinyproxy" 2>/dev/null; then
 		ok "AppArmor: tinyproxy profile compiles with the sdbx rule"
 	else

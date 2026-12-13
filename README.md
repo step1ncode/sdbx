@@ -12,7 +12,7 @@ not another slot) unless a slot is started with an explicit HTTPS allowlist.
 - **VMM:** Firecracker v1.18.0, pinned and checksum-verified, under its jailer.
 - **Guest:** Ubuntu 24.04 userland, Firecracker CI kernel 6.18, a CLI forensics and RE [toolbox](docs/guest.md#toolbox).
 
-This guide describes 0.6.1; see the [releases](https://github.com/step1ncode/sdbx/releases).
+This guide describes 0.6.2; see the [releases](https://github.com/step1ncode/sdbx/releases).
 
 | Document | Contents |
 |---|---|
@@ -145,7 +145,8 @@ inspects files. Details: [security.md](docs/security.md#boundaries).
 namespace (`172.16.42.(4n+1):3128`); `systemd-socket-proxyd` copies each
 connection to a per-slot tinyproxy on host loopback, which allows `CONNECT`
 to port 443 of listed names. nftables and a cgroup IP filter confine both to
-public IPv4 on 443 and the local resolver. Path, layers and non-goals:
+public IPv4 on 443 and systemd-resolved's stub (the proxy gets its own
+`resolv.conf` naming it, whatever the host's says). Path, layers and non-goals:
 [egress.md](docs/egress.md).
 
 **Host setup** (`scripts/sdbx-host-setup.sh`, idempotent)

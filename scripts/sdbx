@@ -7,10 +7,11 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 umask 022
 
-SDBX_VERSION=0.6.1
+SDBX_VERSION=0.6.2
 CONF=/etc/sdbx/sdbx.conf
 KEYS=/etc/sdbx/keys
 ALLOWLIST=/etc/sdbx/egress.allow
+EGRESS_RESOLV=/etc/sdbx/egress-resolv.conf   # the proxy's /etc/resolv.conf
 EGRESS_RUN=/run/sdbx-egress
 EGRESS_USER=sdbx-egress
 EGRESS_PORT=3128              # in the slot's namespace, where the guest connects
@@ -211,6 +212,18 @@ vmm_kill() {
 # stopped by systemd with the slot.
 egress_close() {
 	rm -f "$EGRESS_RUN/slot-$SLOT.conf" "$EGRESS_RUN/slot-$SLOT.filter"
+}
+
+# The proxy resolves names through systemd-resolved's stub, 127.0.0.53, the
+# only DNS server sdbx.nft lets it use: whatever the host's /etc/resolv.conf
+# says (a static "nameserver 1.1.1.1", a DHCP resolver), the proxy unit sees
+# $EGRESS_RESOLV on /etc/resolv.conf, which names the stub. The file must be
+# there before the unit starts (systemd sets up the bind mount even for its
+# privileged ExecStartPre=+), and the stub must be listening.
+resolver_stub_ok() {
+	trusted_file "$EGRESS_RESOLV"
+	ss -Hlnu 'sport = :53' 2>/dev/null | grep -q '127\.0\.0\.53[:%]' ||
+		die "egress needs systemd-resolved's stub on 127.0.0.53 (systemctl enable --now systemd-resolved; DNSStubListener must not be \"no\")"
 }
 
 # Kill a leftover VMM for this slot and remove every per-instance resource.
@@ -569,6 +582,7 @@ egress_prepare() {
 	[[ -x $TINYPROXY ]] || die "$TINYPROXY is missing; re-run sdbx-host-setup.sh"
 	id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 	rules_loaded || die "nftables table 'inet sdbx' is not loaded or incomplete"
+	resolver_stub_ok
 	slot_running
 
 	install -d -m 0755 -o root -g root "$EGRESS_RUN"
@@ -629,6 +643,7 @@ up() {
 		[[ -x $RELAY ]] || die "$RELAY is missing (package systemd)"
 		id -u "$EGRESS_USER" >/dev/null 2>&1 || die "account $EGRESS_USER is missing; re-run sdbx-host-setup.sh"
 		rules_loaded || die "nftables table 'inet sdbx' is not loaded (systemctl start sdbx-firewall)"
+		resolver_stub_ok
 		allowlist_filter >/dev/null
 		: >"$EGRESS_FLAG"
 	fi
