@@ -192,9 +192,9 @@ footer p{margin:0;max-width:none}
     </div>
 
     <div>
-      <div class="layers" role="img" aria-label="Containment layers, outermost first: the Ubuntu host; nftables rules on the host end of the guest link; the jail; KVM and the Firecracker VMM; the untrusted guest running the sample. A connection attempt from the guest is dropped at the nftables layer.">
+      <div class="layers" role="img" aria-label="Containment layers, outermost first: the Ubuntu host; the slot&#39;s own network namespace, with no link to the host&#39;s network; the jail; KVM and the Firecracker VMM; the untrusted guest running the sample. A connection attempt from the guest ends in its namespace.">
         <div class="layer l-host"><div class="tag"><b>Host</b> <span>Ubuntu 26.04, the trusted computing base</span></div>
-          <div class="layer l-net"><div class="tag"><b>nftables on the guest link</b> <span>tcp/22 in, nothing out</span></div>
+          <div class="layer l-net"><div class="tag"><b>Network namespace per slot</b> <span>no link to the host, nothing out</span></div>
             <div class="layer l-jail"><div class="tag"><b>Jail</b> <span>chroot, PID and network namespaces, seccomp, one uid per VMM</span></div>
               <div class="layer l-vmm"><div class="tag"><b>KVM + Firecracker</b> <span>virtio block, net, rng</span></div>
                 <div class="layer l-guest">
@@ -229,7 +229,7 @@ footer p{margin:0;max-width:none}
   <div class="wrap">
     <div class="intro">
       <h2>Five boundaries, all outside the guest</h2>
-      <p>Each one is enforced by a component you already know how to audit: KVM, the Firecracker jailer, systemd and nftables. sdbx adds about 1,100 lines of shell and firewall rules around them.</p>
+      <p>Each one is enforced by a component you already know how to audit: KVM, the Firecracker jailer, Linux network namespaces, systemd and nftables. sdbx adds about 1,100 lines of shell and firewall rules around them.</p>
     </div>
     <table class="bounds">
       <thead><tr><th scope="col">Boundary</th><th scope="col">Enforced by</th><th scope="col">What it stops</th></tr></thead>
@@ -237,7 +237,7 @@ footer p{margin:0;max-width:none}
         <tr><th scope="row">Guest to VMM</th><td data-h="Enforced by">KVM and Firecracker's minimal device model: virtio block, net and rng</td><td data-h="Stops">Guest code touching host memory or devices</td></tr>
         <tr><th scope="row">VMM to host</th><td data-h="Enforced by">The jailer: chroot and <code>pivot_root</code>, PID namespace, a network namespace of its own, a distinct unprivileged uid and gid per VMM, seccomp filters, no API socket</td><td data-h="Stops">A VMM escape acting as root, seeing the host filesystem or network, or reaching another VMM</td></tr>
         <tr><th scope="row">Resources</th><td data-h="Enforced by">systemd cgroup v2 limits (<code>MemoryMax</code>, <code>CPUQuota</code>, <code>TasksMax</code>) and virtio rate limiters</td><td data-h="Stops">A sample starving the host of memory, CPU, disk or network</td></tr>
-        <tr><th scope="row">Network</th><td data-h="Enforced by">nftables table <code>inet sdbx</code> on the host end of each guest link, with source-address validation</td><td data-h="Stops">Any guest-initiated connection, to the host or through it, and forged packets aimed at the host's other connections</td></tr>
+        <tr><th scope="row">Network</th><td data-h="Enforced by">The guest link ends inside the slot&#39;s own network namespace, which has no other interface and no route: the host&#39;s network has no interface towards any guest</td><td data-h="Stops">Any connection from a guest to the host, through it, or to another slot, whatever the host firewall or <code>ip_forward</code> say</td></tr>
         <tr><th scope="row">Persistence</th><td data-h="Enforced by">Read-only golden image, throwaway copy per start</td><td data-h="Stops">Anything surviving from one analysis to the next</td></tr>
       </tbody>
     </table>
@@ -248,7 +248,7 @@ footer p{margin:0;max-width:none}
   <div class="wrap">
     <div class="intro">
       <h2>One analysis, start to finish</h2>
-      <p>One command drives the whole lifecycle. Analysts do not need root on the host: they connect through it with <code>ProxyJump</code> and their own key.</p>
+      <p>One command drives the whole lifecycle. Guests are reachable only from their namespace, through <code>sdbx ssh</code>, <code>put</code> and <code>get</code> on the host.</p>
     </div>
     <div class="two">
       <figure>
@@ -316,15 +316,15 @@ api.anthropic.com
 
 <span class="a">$</span> sudo sdbx up 3 --egress        <span class="c"># this slot only</span>
 <span class="a">$</span> sudo sdbx status
-SLOT  STATE      GUEST            LINK        EGRESS
-0     active     172.16.42.2      sdbx-veth0  none
-3     active     172.16.42.14     sdbx-veth3  allowlist
+SLOT  STATE      GUEST            NETNS       EGRESS
+0     active     172.16.42.2      sdbx-0      none
+3     active     172.16.42.14     sdbx-3      allowlist
 <span class="a">$</span> sudo journalctl -u sdbx-egress@3 -f   <span class="c"># every request, allowed or refused</span></pre>
       </figure>
     </div>
     <ul class="three" style="margin-top:clamp(24px,3vw,40px)">
       <li><h3>HTTPS to listed names, nothing else</h3><p>A proxy per slot allows <code>CONNECT</code> to port 443 of the names you listed. Addresses, other ports and plain HTTP get a 403. The guest still has no DNS and no direct connection.</p></li>
-      <li><h3>The firewall confines the proxy too</h3><p>The proxy's account can only resolve names and open TLS connections to public addresses. A listed name that resolves to your intranet or a cloud metadata service is rejected and logged.</p></li>
+      <li><h3>The firewall confines the proxy too</h3><p>The guest&#39;s packets still stay in its namespace: a relay carries only the byte stream to the proxy. The proxy&#39;s account can only resolve names and open TLS connections to public addresses. A listed name that resolves to your intranet or a cloud metadata service is rejected and logged.</p></li>
       <li><h3>It filters destinations, not content</h3><p>TLS is not intercepted, so every listed host is a channel through which the guest can send out what it can read. Put in the guest only what may leave it.</p></li>
     </ul>
   </div>
@@ -363,7 +363,7 @@ SLOT  STATE      GUEST            LINK        EGRESS
       <li><h3>A shared host is a weaker host</h3><p>The sandbox shares CPU caches and a kernel with everything else on the machine. Use a dedicated host, disable SMT and KSM, and keep microcode current.</p></li>
       <li><h3>Egress trusts the requested name</h3><p>The proxy does not compare the name it allowed with the TLS server name inside the tunnel. On a CDN, an allowed name can be a door to its neighbours. List dedicated API hosts.</p></li>
       <li><h3>The host's SSH client faces the guest</h3><p>It runs as root against a server the guest controls. Its features are switched off and one host key is pinned, but it is still a parser fed hostile input.</p></li>
-      <li><h3>Guest traffic still reaches the host's network stack</h3><p>Each VMM is in its own network namespace, but its guest's packets arrive in the host's, where the nftables table is what drops them. Terminating them in the namespace would need relays for SSH and egress.</p></li>
+      <li><h3>No remote access through the host</h3><p>Guests are reachable only from their namespace, so analysts use <code>sudo sdbx ssh</code> on the host. sdbx 0.5.0 kept <code>ProxyJump</code> to guests; use it if you need that.</p></li>
     </ul>
   </div>
 </section>

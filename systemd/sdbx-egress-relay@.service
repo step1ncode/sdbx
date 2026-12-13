@@ -1,0 +1,35 @@
+[Unit]
+Description=Relay from the network namespace of sdbx slot %i to its egress proxy
+Documentation=man:systemd-socket-proxyd(8)
+BindsTo=sdbx-egress@%i.service
+After=sdbx-egress@%i.service
+
+[Service]
+# Receives the listening socket from sdbx-egress-relay@%i.socket (inside the
+# slot's namespace) and copies each connection, byte for byte, to the slot's
+# proxy on the host's loopback. It parses nothing the guest sends.
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=64 127.42.%i.1:3128
+User=sdbx-egress
+Group=sdbx-egress
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=64M
+TasksMax=16

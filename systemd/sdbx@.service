@@ -1,9 +1,8 @@
 [Unit]
 Description=Jailed Firecracker sandbox, slot %i
 Documentation=https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md
-# No sandbox without its firewall: stopping the rules stops the VMs first.
-BindsTo=sdbx-firewall.service
-After=sdbx-firewall.service
+# No dependency on the nftables rules: a guest's packets never leave its
+# network namespace. Egress slots depend on them through sdbx-egress@.service.
 
 [Service]
 # "sdbx _launch" starts the jailer, then stays in the foreground for as long

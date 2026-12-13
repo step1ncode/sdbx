@@ -2,23 +2,25 @@
 Description=Allowlisted egress proxy for sdbx sandbox, slot %i
 Documentation=man:tinyproxy.conf(5)
 # Lives and dies with its sandbox: started by "sdbx up <slot> --egress" once
-# the slot's host link exists, stopped as soon as sdbx@%i.service stops.
-BindsTo=sdbx@%i.service
-After=sdbx@%i.service
+# the slot's network namespace exists, stopped as soon as sdbx@%i.service
+# stops. No proxy without the rules that confine it.
+BindsTo=sdbx@%i.service sdbx-firewall.service
+After=sdbx@%i.service sdbx-firewall.service
 
 [Service]
 Type=exec
-# As root ("+"): check /etc/sdbx/egress.allow, write this slot's proxy
-# configuration, then let this slot's host link reach the proxy port.
+# As root ("+"): check /etc/sdbx/egress.allow and write this slot's proxy
+# configuration. The proxy listens on 127.42.%i.1:3128, on the host's
+# loopback, where sdbx.nft lets only the relay (sdbx-egress-relay@%i) in.
 ExecStartPre=+/usr/local/sbin/sdbx _egress_prepare %i
 ExecStart=/usr/bin/tinyproxy -d -c /run/sdbx-egress/slot-%i.conf
 # Runs on stop and on failure: the slot is closed again every time.
 ExecStopPost=+/usr/local/sbin/sdbx _egress_cleanup %i
 Restart=no
 
-# The proxy is the one host process a guest may talk to. It runs as its own
-# account, which sdbx.nft limits to DNS and tcp/443 towards public addresses,
-# and it sees the host read-only.
+# The proxy is the one host process that parses what a guest sends. It runs
+# as its own account, which sdbx.nft limits to DNS and tcp/443 towards public
+# addresses, and it sees the host read-only.
 User=sdbx-egress
 Group=sdbx-egress
 NoNewPrivileges=yes
