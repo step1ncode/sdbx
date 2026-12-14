@@ -47,12 +47,13 @@ The setup script reports these; it changes only KSM.
   writable by root only: the jailer trusts its inputs.
 - **Ship the journal off the host**: VMM log tails, proxy and relay logs,
   `sdbx egress reject` kernel logs and unit transitions are the audit trail.
-- **Mount `/proc` with `hidepid=invisible`** (or `hidepid=2`), so an
-  unprivileged process cannot enumerate sibling VMMs or host processes via
-  `/proc`. Apply immediately with `sudo mount -o remount,hidepid=invisible /proc`,
-  and make it persistent in `/etc/fstab` using
-  `proc  /proc  proc  defaults,hidepid=invisible  0  0`
-  (add `gid=<group>` if monitoring or system services need full `/proc` visibility).
+- **`/proc` `hidepid=invisible`** (optional, other local accounts only).
+  sdbx does not rely on it: the VMM's jail has no `/proc`; clients and egress
+  units run with `ProtectProc=invisible` in their own PID namespace. No effect
+  on root, `CAP_SYS_PTRACE` or same-uid processes; may break polkit and
+  logind. Test with `mount -o remount,hidepid=invisible /proc` before
+  `/etc/fstab`. A `gid=` group sees every process: use a dedicated one, never
+  with analysts or `sdbx-*` accounts.
 
 ## Residual risks and limits
 
