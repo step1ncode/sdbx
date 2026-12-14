@@ -47,6 +47,12 @@ The setup script reports these; it changes only KSM.
   writable by root only: the jailer trusts its inputs.
 - **Ship the journal off the host**: VMM log tails, proxy and relay logs,
   `sdbx egress reject` kernel logs and unit transitions are the audit trail.
+- **Mount `/proc` with `hidepid=invisible`** (or `hidepid=2`), so an
+  unprivileged process cannot enumerate sibling VMMs or host processes via
+  `/proc`. Apply immediately with `sudo mount -o remount,hidepid=invisible /proc`,
+  and make it persistent in `/etc/fstab` using
+  `proc  /proc  proc  defaults,hidepid=invisible  0  0`
+  (add `gid=<group>` if monitoring or system services need full `/proc` visibility).
 
 ## Residual risks and limits
 

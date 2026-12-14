@@ -163,7 +163,7 @@ public IPv4 on 443 and systemd-resolved's stub (the proxy gets its own
 - Guest kernel (series 6.18) from the Firecracker CI artifacts, pinned by
   `KERNEL_SHA256`. Golden images and keys readable by root only.
 - `sdbx.nft` and `sdbx-firewall.service`, the units, KSM off at every boot,
-  and a read-only posture report (kernel, SMT, KSM, swap, forwarding).
+  and a read-only posture report (kernel, SMT, KSM, swap, forwarding, /proc hidepid).
 
 The guest image build is described in [guest.md](docs/guest.md).
 

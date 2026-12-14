@@ -254,6 +254,14 @@ else
 	echo "    swap:     none"
 fi
 echo "    forward:  net.ipv4.ip_forward=$(cat /proc/sys/net/ipv4/ip_forward)  (not needed by sdbx; guests have no link to the host's network)"
+proc_opts=$(findmnt -n -o OPTIONS /proc 2>/dev/null || true)
+if [[ -z $proc_opts ]]; then
+	hidepid=unknown
+else
+	hidepid=$(sed -n 's/.*hidepid=\([^,]*\).*/\1/p' <<<"$proc_opts")
+	hidepid=${hidepid:-0}
+fi
+echo "    proc:     hidepid=$hidepid  (recommended: 2 or invisible)"
 echo "    egress:   EGRESS_PROXY=$EGRESS_PROXY  (\"sdbx up <slot> --egress\" $([[ $EGRESS_PROXY == yes ]] && echo available || echo disabled))"
 
 info "done. Next: add analyst keys to /etc/sdbx/authorized_keys, then run scripts/sdbx-build-image.sh"
