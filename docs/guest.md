@@ -36,7 +36,7 @@ the guest and marks anything missing.
 
 Python modules for scripting: `capstone`, `pefile`, `elftools`, `magic`, `yara`.
 
-Three points to know before relying on it:
+Before relying on it:
 
 - **Versions are those of Ubuntu 24.04.** radare2 is 5.5.0 and binwalk is
   2.3.4. If you need current releases, build them into the image yourself.
@@ -52,25 +52,6 @@ To change the toolbox, edit `GUEST_PACKAGES` and `GUEST_TOOLBOX` in
 
 ## Shell
 
-An interactive shell in the guest opens with the sandbox banner and a prompt
-in the radare2 style, where the "address" is the exit status of the last
-command (green for 0, red otherwise):
-
-```
-         _ _
- ___  __| | |____  __
-/ __|/ _` | '_ \ \/ /
-\__ \ (_| | |_) >  <
-|___/\__,_|_.__/_/\_\
- step in sandbox: a jailed Firecracker microVM
- -- r2 says "invalid address". The sandbox says "invalid internet".
-
- samples: ~/samples   tools: sdbx-tools   network: none, by design
- This VM and its disk are destroyed at "sdbx down". Copy results out first.
-
-[0x00000000] sandbox:~> r2 -A samples/sample.bin
-```
-
-The one-liner is picked at random from `guest/sdbx-fortunes`; add your own,
-one per line. Nothing is printed for non-interactive sessions, so `scp` and
-`sdbx ssh <slot> <command>` are not disturbed. `SDBX_NO_BANNER=1` silences it.
+Interactive shells open with a banner (one line from `guest/sdbx-fortunes`)
+and a prompt showing the last exit status. Non-interactive sessions print
+nothing; `SDBX_NO_BANNER=1` silences it.

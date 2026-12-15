@@ -7,19 +7,61 @@ control inside the guest (firewall, agent, hardening) is relied upon.
 
 | Boundary | Enforced by | Stops |
 |---|---|---|
-| Guest → VMM | KVM; Firecracker's device model (virtio block, net, rng; no PCI). The 8250 serial device cannot be removed and guest root can write to it whatever `8250.nr_uarts=0` says: in normal runs the VMM's standard output, where it ends, is `/dev/null` | Guest code reaching host memory or devices; guest bytes in the host journal |
-| VMM → host | Jailer: `pivot_root` into a per-slot jail, new PID namespace, `--netns` into the slot's namespace, a uid/gid per slot (`sdbx-vm<n>`, no supplementary groups), seccomp, `--no-api`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE` = disk size | A VMM escape acting as root, seeing host files, host interfaces or listening sockets (abstract Unix sockets included), or another slot's VMM |
-| Network | The guest link ends in `sdbx-<n>`: one TAP, one /30, no route, no IPv6, `rp_filter=1`, loopback down. No veth, no bridge, nothing in the host's namespace | Any guest connection to the host, through it, or to another slot, independently of nftables, ufw, Docker or `ip_forward` |
-| Resources | `sdbx@.service`: `MemoryMax`, `MemorySwapMax=0`, `CPUQuota`, `TasksMax`, `OOMPolicy=kill`; virtio rate limiters | Starving the host of memory, CPU, disk or network bandwidth |
-| Host clients | `ssh`/`scp` via `systemd-run`: a transient service per transfer, uid `sdbx-ops`, in the slot's namespace. No capability, `AF_INET` only, cgroup IP filter allowing the guest's address only, `ProtectSystem=strict`, empty `/home` `/root` `/var`, an empty read-only `/dev/shm`, `/etc/sdbx` reduced to the key and pinned host key, private `/tmp`, PID namespace, `@system-service` seccomp; the cgroup is killed when the transfer ends. Its standard input is never the operator's terminal: a pseudo-terminal of its own for an interactive shell, `/dev/null` for a command or a transfer run from a terminal (piped or redirected input is passed on). The client ignores every config file, pins one host key, has forwarding/tunnels/local commands/host-key updates off | A hostile sshd exploiting a client bug to act as root, read operator files, reach host services, or persist; root never runs a client |
-| Transfers | `put`: root stages regular files into a root-owned directory the client may only read. `get`: the client writes into a fresh directory; root takes it over (`chown -R -P`, `0700`) once the client's cgroup is gone, keeps regular files and directories only, strips execute/setuid/setgid, refuses to overwrite, and writes only into a destination no one else can modify (owner and every parent checked) | Path redirection and file-type tricks by the guest or a compromised client |
-| Terminal | Guest output on a terminal (`sdbx ssh`, `sdbx console`) goes through a filter that parses each escape sequence whole and keeps it or drops it whole. Kept: printable ASCII, `\t\n\r\b`; CSI for cursor movement and position, insert/delete, erase, scroll region, SGR (colours), cursor shape and visibility, alternate screen, bracketed paste, insert mode, application cursor keys; `ESC 7`/`8`/`M`/`=`/`>`/`(B`. Dropped: OSC (52 clipboard, titles, 8 links), DCS, SOS, PM, APC, queries (`6n`, `c`, `21t`), window operations, C1 controls; non-ASCII becomes `?`. Sequences split across reads are reassembled; tested by `tests/check.sh`. Journal lines shown when a start fails are reduced to printable ASCII. Guest-chosen names in sdbx messages are `%q`-quoted | Clipboard injection (paste-jacking into a host shell), title/link spoofing, replies injected into input, terminal-emulator bugs |
-| Persistence | Read-only golden image, throwaway copy per start, keys injected before first boot; the used disk is never mounted on the host | Anything surviving from one analysis to the next; host parsing a guest-modified filesystem |
-| Cleanup | The VMM is found by its uid (`pgrep`/`pkill -U`), never by a PID file in the jail; the VMM log is opened first, then judged by what was opened (regular file, one link, own path), capped at 1 MiB and stripped of control characters | A guest-controlled jail redirecting root's reads, kills or writes |
+| Guest → VMM | KVM; Firecracker's device model (virtio blk, net, rng; no PCI); VMM stdout to `/dev/null` | Guest code reaching host memory or devices; guest bytes in the journal |
+| VMM → host | Jailer: `pivot_root`, PID namespace, `--netns`, uid/gid per slot (`sdbx-vm<n>`, no supplementary groups), seccomp, `--no-api`, `RLIMIT_NOFILE`, `RLIMIT_FSIZE` = disk size | A VMM escape acting as root, seeing host files, interfaces, sockets (abstract included) or another slot |
+| Network | Guest link ends in `sdbx-<n>`: one TAP, one /30, no route, no IPv6, `rp_filter=1`, loopback down; no veth, no bridge | Any guest connection to the host, through it, or to another slot, independently of nftables, ufw, Docker or `ip_forward` |
+| Resources | `sdbx@.service`: `MemoryMax`, `MemorySwapMax=0`, `CPUQuota`, `TasksMax`, `OOMPolicy=kill`; virtio rate limiters | Starving the host |
+| Host clients | Unprivileged, confined transient unit per transfer: [details](#host-clients) | A hostile sshd exploiting a client bug |
+| Transfers | Root stages and takes over files; [details](#transfers) | Path redirection, file-type tricks |
+| Terminal | Escape-sequence filter: [details](#terminal) | Paste-jacking, spoofing, injected replies, emulator bugs |
+| Persistence | Read-only golden image, throwaway copy per start, keys injected before first boot; a used disk is never mounted on the host | Persistence across analyses; host parsing a guest-modified filesystem |
+| Cleanup | VMM found by uid (`pkill -U`), never by PID file; VMM log opened first, then checked (regular, one link, own path), capped at 1 MiB, control characters stripped | A guest-controlled jail redirecting root's reads, kills or writes |
 
-Accounts are checked by the setup script: system uid, no login shell, a
-primary group of its own with no members, no uid/gid shared between sdbx
-accounts. It refuses to continue otherwise.
+The setup script checks every sdbx account (system uid, no shell, own group
+without members, no shared uid/gid) and refuses to continue otherwise.
+
+### Host clients
+
+`ssh`/`scp` run through `systemd-run`, one transient service per transfer.
+Root never runs a client.
+
+- uid `sdbx-ops` in the slot's namespace. No capability, `AF_INET` only,
+  cgroup IP filter allowing the guest's address only, `@system-service`
+  seccomp, own PID namespace.
+- `ProtectSystem=strict`; empty `/home`, `/root`, `/var` and read-only
+  `/dev/shm`; private `/tmp`; `/etc/sdbx` reduced to the key and the pinned
+  host key.
+- Standard input is never the operator's terminal: a pseudo-terminal of its
+  own for a shell, `/dev/null` otherwise. Piped or redirected input is passed
+  on.
+- Config files are ignored. One host key is pinned. Forwarding, tunnels, local
+  commands and host-key updates are off.
+- The cgroup is killed when the transfer ends.
+
+### Transfers
+
+- `put`: root stages regular files into a root-owned directory the client
+  can only read.
+- `get`: the client writes into a fresh directory. Once its cgroup is gone,
+  root takes it over (`chown -R -P`, `0700`), keeps regular files and
+  directories only, and strips execute/setuid/setgid. It refuses to
+  overwrite, and writes only into a destination nobody else can modify
+  (owner and every parent checked).
+
+### Terminal
+
+Guest output on a terminal (`sdbx ssh`, `sdbx console`) is parsed one escape
+sequence at a time, and each sequence is kept or dropped whole. Sequences
+split across reads are reassembled; `tests/check.sh` tests this.
+
+- Kept: printable ASCII and `\t\n\r\b`. CSI sequences for cursor movement and
+  position, insert/delete, erase, scroll region, SGR, cursor shape and
+  visibility, alternate screen, bracketed paste, insert mode and application
+  cursor keys. `ESC 7`/`8`/`M`/`=`/`>`/`(B`.
+- Dropped: OSC (clipboard 52, titles, links), DCS, SOS, PM, APC, queries
+  (`6n`, `c`, `21t`), window operations, C1 controls. Non-ASCII becomes `?`.
+- Journal lines shown when a start fails are reduced to printable ASCII.
+  Guest-chosen names in sdbx messages are `%q`-quoted.
 
 ## Host hardening
 
@@ -91,6 +133,9 @@ Ordered by what a researcher should weigh first.
 - **`sdbx get` keeps the names the guest chose**, hidden ones included. Copy
   into a directory made for the case, not into a home directory, where a new
   `.bash_aliases` would be read at the next login.
+- **`sdbx pcap`** runs `tcpdump` as root inside the slot's namespace. It
+  writes raw packets (`-w`) and dissects nothing. Treat the capture as hostile
+  input wherever you open it.
 - **`sdbx console`** runs outside `sdbx@.service`: no cgroup limits, serial
   output shown (filtered). Boot debugging only.
 - **Egress** is a destination filter with a shared account and a C parser on

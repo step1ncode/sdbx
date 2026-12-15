@@ -1,47 +1,17 @@
 # Testing
 
-## Before a commit: `tests/check.sh`
+## Automated tests
 
-`tests/check.sh` runs in seconds without root: bash syntax and shellcheck on
-every script, `systemd-analyze verify` on the units, `nft -c` on the rules
-(in a container when not root), the AppArmor rule compiled against Ubuntu's
-tinyproxy profile, the shipped `sdbx.conf` against sdbx's own checks, a guard
-that `sdbx@.service` keeps the host's mount namespace, guards on the egress
-units (no `PrivatePIDs=` on the socket-activated relay, no specifier in IP
-filters), the version stated in the README, links between the documents,
-and repository policy (no changelog file in the tree, no AI
-`Co-Authored-By` trailer).
-
-`tests/check.sh --kernel` adds `tests/netns-test.sh`, run in a disposable
-privileged Docker container that runs systemd, against the host kernel. It
-drives the real `sdbx _prepare`, `_cleanup`, `_egress_prepare`, `ssh`, `put`,
-`get` and `pcap`, the real `sdbx.nft`, the real egress units (tinyproxy, the
-socket in the namespace and the relay) and the real `systemd-run` clients,
-with a real `sshd` behind a TAP forwarder that stands in for Firecracker. It
-checks that a guest reaches nothing but its namespace, with or without the
-nftables table; that a client sees no host file it should not, has no Unix
-socket and leaves no process behind; that guest escape sequences do not
-reach a terminal; that egress lets through listed names only and that the
-units' IP filter holds without the table; and that cleanup finds the VMM by
-its account. It does not boot Firecracker, and it cannot load the AppArmor
-rule (that would change the host's policy).
-
-`sudo tests/host-test.sh [slot]` covers that on an installed host: it boots a
-real guest with `--egress` in a free slot (the last one by default), checks
-the VMM's account, jail and namespace, egress through the real proxy under
-AppArmor, what the guest can reach of the host, a `put` and `get` round trip,
-and that nothing is left after `sdbx down`.
-
-```
-tests/check.sh             # before every commit
-tests/check.sh --kernel    # before every push, and after kernel or network changes
-sudo tests/host-test.sh    # on the host, after installing or upgrading
-```
+| Script | When, needs | Covers | Does not cover |
+|---|---|---|---|
+| `tests/check.sh` | Every commit; no root, seconds | bash syntax, shellcheck, `systemd-analyze verify`, `nft -c` (container if not root), AppArmor rule compiled against Ubuntu's profile, shipped `sdbx.conf` validation, unit guards (`sdbx@.service` keeps the host mount namespace, relay has no `PrivatePIDs=`, no specifier in IP filters), terminal filter, README version, document links, policy (no changelog, no AI `Co-Authored-By`) | Anything at runtime |
+| `tests/check.sh --kernel` | Every push, and after kernel or network changes; Docker, privileged | `tests/netns-test.sh` in a systemd container against the host kernel: real `_prepare`, `_cleanup`, `ssh`/`put`/`get`/`pcap`, `sdbx.nft`, egress units and `systemd-run` clients, with a real `sshd` behind a TAP forwarder. Checks that the guest reaches only its namespace (with and without the table), that clients see no forbidden host file, hold no Unix socket and leave no process behind, that escape sequences are filtered, that egress allows listed names only (unit IP filter alone included), and that cleanup finds the VMM by uid | Booting Firecracker; loading AppArmor |
+| `sudo tests/host-test.sh [slot]` | After install or upgrade; installed host | A real guest with `--egress` in a free slot (last by default): VMM account, jail, namespace, egress through the real proxy under AppArmor, guest reach to the host, `put`/`get` round trip, nothing left after `down` | |
 
 ## Manual acceptance tests
 
-`tests/host-test.sh` automates most of these. Run them by hand after
-installation and after every host kernel, Firecracker or image change. Each line states the expected result.
+Mostly automated by `tests/host-test.sh`. Run by hand after every host kernel,
+Firecracker or image change; comments give the expected result.
 
 ```
 sudo sdbx up 0
