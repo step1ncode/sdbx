@@ -17,6 +17,7 @@ This guide describes 0.6.3; see the [releases](https://github.com/step1ncode/sdb
 | Document | Contents |
 |---|---|
 | [docs/security.md](docs/security.md) | Boundaries in detail, host hardening, residual risks and limits |
+| [docs/internals.md](docs/internals.md) | Slot lifecycle (prepare, launch, cleanup), host setup |
 | [docs/egress.md](docs/egress.md) | Allowlisted egress: path, enforcement layers, ruleset, non-goals |
 | [docs/guest.md](docs/guest.md) | Golden image build, toolbox, guest shell |
 | [docs/operations.md](docs/operations.md) | Upgrading, maintenance, troubleshooting, uninstall |
@@ -68,18 +69,13 @@ sudo sdbx console 0                     # boot debugging: serial console, no cgr
 ```
 
 - **`down` is destructive.** Pull results first.
-- **What comes out is hostile.** `get` keeps regular files and directories,
-  strips execute/setuid/setgid bits, never overwrites, and writes only into a
-  directory that you or root own and nobody else can modify (parents
-  included, sticky `/tmp` excepted). Keep results on `noexec` storage.
-- **Your terminal sees filtered guest output.** What a shell and an editor
-  need passes (cursor movement, insert/delete, erase, colours, alternate
-  screen); clipboard (OSC 52), title, link, query and other sequences are
-  dropped whole, non-ASCII shows as `?`. Output redirected to a file or pipe is unchanged,
-  so do not `cat` it on a terminal.
-- **Guests are reachable only from their namespace**: use `sudo sdbx ssh`, not
-  `ssh 172.16.42.2`. `ProxyJump` from workstations needs
-  [0.5.0](docs/operations.md#remote-access-removed-in-060).
+- **Output is hostile.** `get` keeps regular files and directories only,
+  strips execute/setuid/setgid, never overwrites, and writes only into a
+  directory no one else can modify. Keep results on `noexec` storage.
+- **Terminal output is filtered**, redirected output is not: never `cat` a
+  redirected file on a terminal.
+- **Guests are reachable only from their namespace**: `sudo sdbx ssh`, not
+  `ssh 172.16.42.2`.
 
 ## How it works
 
@@ -88,84 +84,16 @@ sudo sdbx console 0                     # boot debugging: serial console, no cgr
 **Slot `n`** owns the network namespace `sdbx-<n>`, the TAP `sdbx-tap<n>`, the
 subnet `172.16.42.(4n)/30` (namespace side `.4n+1`, guest `.4n+2`), the VMM
 account `sdbx-vm<n>`, the jail `/srv/jailer/firecracker/sdbx-<n>` and the unit
-`sdbx@<n>.service`. `sdbx up <n>` starts that unit, which runs three steps.
+`sdbx@<n>.service`.
 
-**1. Prepare** (`sdbx _prepare`, root)
-- Refuses if `MemoryMax` < guest RAM + 256 MiB, if the slot account is missing
-  or uid 0, or (egress slots) if the nftables table is not loaded.
-- Copies the golden image into the jail (`cp --reflink=auto --sparse=always`),
-  mounts that still-trusted copy `nosuid,nodev,noexec` to inject the
-  authorised keys (refusing a symlink on any written path), unmounts it, and
-  only then hands it to `sdbx-vm<n>`. A disk that has run is never mounted on
-  the host again.
-- Builds the namespace: loopback down, IPv6 off, `rp_filter=1`, one TAP owned
-  by the slot uid with the /30, no other route. No veth or bridge links it to
-  the host. The guest's default route and resolver point at the namespace
-  side, where nothing listens: a sample's attempts show in `sdbx pcap` and
-  reach nothing.
-- Writes `vm.json`: vCPUs and memory from `sdbx.conf`, `smt: false`,
-  virtio-blk and virtio-net with token-bucket limiters, `entropy`, network
-  from the kernel command line (`ip=`), `nomodule`, serial unused by the
-  guest kernel (`8250.nr_uarts=0`). Guest root can still write to the device:
-  the launcher sends the VMM's standard output to `/dev/null`.
-
-**2. Launch** (`sdbx _launch`)
-
-```
-jailer --id sdbx-0 --exec-file /usr/local/bin/firecracker \
-       --uid <sdbx-vm0> --gid <sdbx-vm0> --netns /run/netns/sdbx-0 \
-       --chroot-base-dir /srv/jailer --cgroup-version 2 --parent-cgroup <sdbx@0.service> \
-       --resource-limit no-file=1024 --resource-limit fsize=<disk size> --new-pid-ns \
-       -- --config-file /vm.json --no-api --log-path /firecracker.log --level Warning
-```
-
-The VMM stays in the unit's cgroup, so limits live in the unit file only.
-`fsize` caps every file the VMM writes (its log is the one a guest can grow)
-at the disk size. With `--new-pid-ns` the jailer forks and exits, so the
-unit is `Type=exec` on the launcher, which waits for the VMM (found by uid).
-On egress slots it also checks every second that the egress rules are still
-loaded, and stops the slot if they are not.
-
-**3. Cleanup** (`sdbx _cleanup`, on stop, failure or guest poweroff)
-- `pkill -KILL -U sdbx-vm<n>`, then waits: the VMM is found by its account,
-  never by a PID file it could forge.
-- Keeps the VMM log: opened first, then accepted only as a regular file with
-  one link at its own path, capped at 1 MiB, control characters stripped,
-  written to `/var/log/sdbx/sdbx-<n>.log`.
-- Deletes the namespace (with its TAP) and the jail, disk included.
-
-**Clients.** `sdbx ssh`, `put` and `get` run `ssh`/`scp` through `systemd-run`,
-in a transient `sdbx-client-<n>-<pid>.service`: as `sdbx-ops`, joined to
-`/run/netns/sdbx-<n>`, with no capability, IPv4 only, a cgroup IP filter
-allowing the guest's address alone, empty `/home`, `/root`, `/var` and
-`/dev/shm`,
-`/etc/sdbx` reduced to the operations key and the pinned host key, and the
-whole cgroup killed when the transfer ends. Its standard input is never your
-terminal (a command reads piped or redirected input only). The client ignores every config
-file and has forwarding and host-key updates off. Root only stages and
-inspects files. Details: [security.md](docs/security.md#boundaries).
-
-**Egress** (opt-in per slot). systemd holds a socket inside the slot's
-namespace (`172.16.42.(4n+1):3128`); `systemd-socket-proxyd` copies each
-connection to a per-slot tinyproxy on host loopback, which allows `CONNECT`
-to port 443 of listed names. nftables and a cgroup IP filter confine both to
-public IPv4 on 443 and systemd-resolved's stub (the proxy gets its own
-`resolv.conf` naming it, whatever the host's says). Path, layers and non-goals:
-[egress.md](docs/egress.md).
-
-**Host setup** (`scripts/sdbx-host-setup.sh`, idempotent)
-- Firecracker: checked against the release checksum, the pinned
-  `FC_TGZ_SHA256` and the archive's manifest; installed `root:root 0755`.
-- Accounts `sdbx-vm<n>`, `sdbx-egress` and `sdbx-ops`, each verified: system
-  uid, no shell, own group without members, no uid or gid shared.
-- With `EGRESS_PROXY="yes"`: tinyproxy, plus an AppArmor local rule for the
-  two per-slot files sdbx writes.
-- Guest kernel (series 6.18) from the Firecracker CI artifacts, pinned by
-  `KERNEL_SHA256`. Golden images and keys readable by root only.
-- `sdbx.nft` and `sdbx-firewall.service`, the units, KSM off at every boot,
-  and a read-only posture report (kernel, SMT, KSM, swap, forwarding, /proc hidepid).
-
-The guest image build is described in [guest.md](docs/guest.md).
+- **Lifecycle.** `sdbx up` starts the unit: root prepares a fresh disk copy
+  and the namespace, the jailer starts the VMM in it, and cleanup kills the
+  VMM by uid and deletes the namespace and jail. [internals.md](docs/internals.md)
+- **Clients.** `ssh`/`scp` never run as root: a confined transient unit as
+  `sdbx-ops`, inside the namespace. [security.md](docs/security.md#host-clients)
+- **Egress** (opt-in). The guest's proxy is a systemd socket on
+  `172.16.42.(4n+1):3128` in its namespace, relayed as bytes to a per-slot
+  tinyproxy on `127.42.<n>.1:842` on host loopback. [egress.md](docs/egress.md)
 
 ## Validation
 

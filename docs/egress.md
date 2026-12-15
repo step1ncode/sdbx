@@ -1,10 +1,8 @@
 # Allowlisted egress
 
-By default a guest reaches nothing; keep malware slots that way. Egress is an
-opt-in per slot, for an untrusted program that needs one API (an AI agent
-under evaluation calling its model, for instance). It is a destination
-filter: read [What it does not do](#what-it-does-not-do) before putting
-anything sensitive in such a slot.
+Opt-in per slot, for an untrusted program that needs one API (for example an
+AI agent calling its model). Keep malware slots without it. It filters
+destinations only: read [What it does not do](#what-it-does-not-do) first.
 
 ## Use
 
@@ -39,8 +37,11 @@ guest ──TCP──> 172.16.42.(4n+1):3128            socket held by systemd i
                public IPv4, tcp/443             DNS via systemd-resolved's stub, 127.0.0.53, only
 ```
 
-Only the byte stream crosses into the host's network namespace; no guest
-packet does.
+Two ports, two hops. **3128** is what the guest sees (`https_proxy`): a
+socket systemd holds inside the slot's namespace. **842** is tinyproxy on host
+loopback, one address per slot. It is below 1024, so no unprivileged account
+can bind it first, and only `sdbx-egress` may connect to it. Only the byte
+stream crosses into the host's network namespace; no guest packet does.
 
 ## Enforcement
 
@@ -52,7 +53,7 @@ packet does.
 | Where the proxy goes (unit) | Independent of nftables: `IPAddressDeny=` (cgroup BPF) drops private, loopback, link-local, multicast, reserved and all IPv6 destinations, except `127.0.0.1` (the relay) and `127.0.0.53`. Another slot's proxy is unreachable. `RestrictAddressFamilies=AF_INET`: no Unix socket, so no D-Bus, systemd or abstract socket, which nftables cannot see. |
 | DNS | The proxy resolves through systemd-resolved's stub only. Its unit binds `/etc/sdbx/egress-resolv.conf` (`nameserver 127.0.0.53`, installed by the setup script) on `/etc/resolv.conf`, so a host whose own `resolv.conf` names a public or LAN resolver works too; resolved does the upstream query under its own account. `sdbx up --egress` refuses if nothing listens on `127.0.0.53:53`. |
 | Process confinement | Read-only host, private `/tmp`, empty read-only `/dev/shm`, `@system-service` seccomp filter, own PID namespace (proxy), private `/proc` view and IPC, `CAP_NET_BIND_SERVICE` only. AppArmor (Ubuntu's `tinyproxy` profile) with a local rule for the two per-slot files. |
-| Relay | IPv4 sockets only; empty read-only `/dev/shm`; `IPAddressDeny=any`, `IPAddressAllow=127.42.0.0/16`. No PID namespace of its own: systemd passes the socket with `LISTEN_PID` set to the host PID, which a process that is PID 1 in its own namespace does not match, so it would ignore the socket (the 0.6.0 bug; guarded by `tests/check.sh`). |
+| Relay | IPv4 sockets only; empty read-only `/dev/shm`; `IPAddressDeny=any`, `IPAddressAllow=127.42.0.0/16`. No PID namespace of its own: socket activation passes `LISTEN_PID` as a host PID (guarded by `tests/check.sh`). |
 | Fail closed | An egress slot does not start without the nftables table; the proxy stops with `sdbx-firewall.service`; a running egress slot is stopped within a second if the table, or the marked last rule of either chain, disappears. |
 
 systemd does not expand `%i` in `IPAddressAllow=`/`IPAddressDeny=` and drops
